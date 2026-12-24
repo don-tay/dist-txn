@@ -2,7 +2,11 @@ import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { plainToInstance } from 'class-transformer';
 import { v7 as uuidv7 } from 'uuid';
-import { Transfer } from '../../domain/entities/transfer.entity';
+import {
+  Transfer,
+  WalletResult,
+  type WalletTransition,
+} from '../../domain/entities/transfer.entity';
 import {
   TRANSFER_REPOSITORY,
   type TransferRepository,
@@ -13,6 +17,11 @@ import {
 } from '../dtos/transfer-response.dto';
 
 const DEFAULT_SAGA_TIMEOUT_MS = 60_000;
+
+export enum WalletResultAction {
+  ACKNOWLEDGE = 'ACKNOWLEDGE',
+  RETRY = 'RETRY',
+}
 
 @Injectable()
 export class TransferService {
@@ -58,11 +67,17 @@ export class TransferService {
 
   async applyWalletResult(
     transferId: string,
-    apply: (transfer: Transfer) => Transfer | null,
-  ): Promise<void> {
+    apply: (transfer: Transfer) => WalletTransition,
+  ): Promise<WalletResultAction> {
     const transfer = await this.transferRepository.findById(transferId);
-    if (!transfer) return;
+    if (!transfer) return WalletResultAction.ACKNOWLEDGE;
     const changed = apply(transfer);
-    if (changed) await this.transferRepository.save(changed);
+    if (changed === WalletResult.IGNORED) return WalletResultAction.ACKNOWLEDGE;
+    if (changed === WalletResult.AWAITING_DEBIT)
+      return WalletResultAction.RETRY;
+
+    // A competing write won. Redelivery re-evaluates the result against the latest state.
+    const saved = await this.transferRepository.save(changed);
+    return saved ? WalletResultAction.ACKNOWLEDGE : WalletResultAction.RETRY;
   }
 }

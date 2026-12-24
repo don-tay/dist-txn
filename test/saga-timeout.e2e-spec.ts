@@ -9,6 +9,7 @@ import { v7 as uuidv7 } from 'uuid';
 import { AppModule as TransactionAppModule } from '../apps/transaction-service/src/app.module';
 import { AppModule as WalletAppModule } from '../apps/wallet-service/src/app.module';
 import { SagaTimeoutService } from '../apps/transaction-service/src/application/services/saga-timeout.service';
+import { Transfer } from '../apps/transaction-service/src/domain/entities/transfer.entity';
 import {
   TRANSFER_REPOSITORY,
   type TransferRepository,
@@ -258,7 +259,7 @@ describe('Saga Timeout Recovery (e2e)', () => {
       const snapshot = await repository.findById(transferId);
       const credit = snapshot?.recordCredit();
       const timeout = snapshot?.expire(new Date(deadline.getTime() + 1));
-      if (!credit || !timeout)
+      if (!(credit instanceof Transfer) || !timeout)
         throw new Error('Expected two competing changes');
       expect(await repository.save(credit)).toBe(true);
       expect(await repository.save(timeout)).toBe(false);

@@ -33,6 +33,13 @@ type TransferEvent =
   | { type: TransferEventType.FAILED; reason: string }
   | { type: TransferEventType.REFUND_REQUESTED };
 
+export enum WalletResult {
+  IGNORED = 'IGNORED',
+  AWAITING_DEBIT = 'AWAITING_DEBIT',
+}
+
+export type WalletTransition = Transfer | WalletResult;
+
 export class Transfer {
   private constructor(
     readonly state: TransferState,
@@ -63,13 +70,17 @@ export class Transfer {
     return new Transfer(state, state.status, []);
   }
 
-  recordDebit(): Transfer | null {
-    if (this.state.status !== TransferStatus.PENDING) return null;
+  recordDebit(): WalletTransition {
+    if (this.state.status !== TransferStatus.PENDING)
+      return WalletResult.IGNORED;
     return this.transition(TransferStatus.DEBITED, [], null, new Date());
   }
 
-  recordCredit(): Transfer | null {
-    if (this.state.status !== TransferStatus.DEBITED) return null;
+  recordCredit(): WalletTransition {
+    if (this.state.status === TransferStatus.PENDING)
+      return WalletResult.AWAITING_DEBIT;
+    if (this.state.status !== TransferStatus.DEBITED)
+      return WalletResult.IGNORED;
     return this.transition(
       TransferStatus.COMPLETED,
       [{ type: TransferEventType.COMPLETED }],
@@ -78,13 +89,17 @@ export class Transfer {
     );
   }
 
-  rejectDebit(reason: string): Transfer | null {
-    if (this.state.status !== TransferStatus.PENDING) return null;
+  rejectDebit(reason: string): WalletTransition {
+    if (this.state.status !== TransferStatus.PENDING)
+      return WalletResult.IGNORED;
     return this.fail({ reason, now: new Date(), requestRefund: false });
   }
 
-  rejectCredit(reason: string): Transfer | null {
-    if (this.state.status !== TransferStatus.DEBITED) return null;
+  rejectCredit(reason: string): WalletTransition {
+    if (this.state.status === TransferStatus.PENDING)
+      return WalletResult.AWAITING_DEBIT;
+    if (this.state.status !== TransferStatus.DEBITED)
+      return WalletResult.IGNORED;
     // The wallet service already handles the refund on a credit rejection.
     return this.fail({ reason, now: new Date(), requestRefund: false });
   }
