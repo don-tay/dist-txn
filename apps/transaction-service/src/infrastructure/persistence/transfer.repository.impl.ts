@@ -12,6 +12,7 @@ import { In, LessThan, Repository } from 'typeorm';
 import { v7 as uuidv7 } from 'uuid';
 import {
   Transfer,
+  TransferEventType,
   TransferStatus,
 } from '../../domain/entities/transfer.entity';
 import type { TransferRepository } from '../../domain/repositories/transfer.repository';
@@ -84,7 +85,7 @@ function outboxEntries(transfer: Transfer) {
       publishedAt: null,
     };
     switch (event.type) {
-      case 'TransferInitiated':
+      case TransferEventType.INITIATED:
         return {
           ...entry,
           eventType: OutboxEventType.TRANSFER_INITIATED,
@@ -95,13 +96,13 @@ function outboxEntries(transfer: Transfer) {
             amount,
           } satisfies TransferInitiatedEvent,
         };
-      case 'TransferCompleted':
+      case TransferEventType.COMPLETED:
         return {
           ...entry,
           eventType: OutboxEventType.TRANSFER_COMPLETED,
           payload: common satisfies TransferCompletedEvent,
         };
-      case 'TransferFailed':
+      case TransferEventType.FAILED:
         return {
           ...entry,
           eventType: OutboxEventType.TRANSFER_FAILED,
@@ -110,7 +111,7 @@ function outboxEntries(transfer: Transfer) {
             reason: event.reason,
           } satisfies TransferFailedEvent,
         };
-      case 'RefundRequested':
+      case TransferEventType.REFUND_REQUESTED:
         // The wallet consumer uses the existing credit-failed topic for compensation.
         return {
           ...entry,

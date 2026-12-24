@@ -20,11 +20,18 @@ interface TransferState extends TransferDetails {
   readonly updatedAt: Date;
 }
 
+export enum TransferEventType {
+  INITIATED = 'TransferInitiated',
+  COMPLETED = 'TransferCompleted',
+  FAILED = 'TransferFailed',
+  REFUND_REQUESTED = 'RefundRequested',
+}
+
 type TransferEvent =
-  | { type: 'TransferInitiated' }
-  | { type: 'TransferCompleted' }
-  | { type: 'TransferFailed'; reason: string }
-  | { type: 'RefundRequested' };
+  | { type: TransferEventType.INITIATED }
+  | { type: TransferEventType.COMPLETED }
+  | { type: TransferEventType.FAILED; reason: string }
+  | { type: TransferEventType.REFUND_REQUESTED };
 
 export class Transfer {
   private constructor(
@@ -48,7 +55,7 @@ export class Transfer {
         updatedAt: details.createdAt,
       },
       null,
-      [{ type: 'TransferInitiated' }],
+      [{ type: TransferEventType.INITIATED }],
     );
   }
 
@@ -65,7 +72,7 @@ export class Transfer {
     if (this.state.status !== TransferStatus.DEBITED) return null;
     return this.transition(
       TransferStatus.COMPLETED,
-      [{ type: 'TransferCompleted' }],
+      [{ type: TransferEventType.COMPLETED }],
       null,
       new Date(),
     );
@@ -108,8 +115,11 @@ export class Transfer {
     requestRefund: boolean;
   }): Transfer {
     const { reason, now, requestRefund } = args;
-    const events: TransferEvent[] = [{ type: 'TransferFailed', reason }];
-    if (requestRefund) events.push({ type: 'RefundRequested' });
+    const events: TransferEvent[] = [
+      { type: TransferEventType.FAILED, reason },
+    ];
+    if (requestRefund)
+      events.push({ type: TransferEventType.REFUND_REQUESTED });
     return this.transition(TransferStatus.FAILED, events, reason, now);
   }
 

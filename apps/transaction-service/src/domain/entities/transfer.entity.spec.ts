@@ -1,4 +1,4 @@
-import { Transfer, TransferStatus } from './transfer.entity';
+import { Transfer, TransferEventType, TransferStatus } from './transfer.entity';
 
 const details = {
   transferId: 'transfer',
@@ -32,7 +32,7 @@ describe('Transfer', () => {
 
   it('records initiation once and only completes after debit', () => {
     expect(pending.state.status).toBe(TransferStatus.PENDING);
-    expect(pending.events).toEqual([{ type: 'TransferInitiated' }]);
+    expect(pending.events).toEqual([{ type: TransferEventType.INITIATED }]);
     expect(Transfer.restore(pending.state).events).toEqual([]);
     expect(pending.recordCredit()).toBeNull();
     expect(pending.rejectCredit('late')).toBeNull();
@@ -42,7 +42,7 @@ describe('Transfer', () => {
     expect(debited.rejectDebit('late')).toBeNull();
     const completed = debited.recordCredit();
     expect(completed?.state.status).toBe(TransferStatus.COMPLETED);
-    expect(completed?.events).toEqual([{ type: 'TransferCompleted' }]);
+    expect(completed?.events).toEqual([{ type: TransferEventType.COMPLETED }]);
   });
 
   it('records the wallet rejection without requesting a second refund', () => {
@@ -52,7 +52,7 @@ describe('Transfer', () => {
     ]) {
       expect(failed?.state.failureReason).toBe('rejected');
       expect(failed?.events).toEqual([
-        { type: 'TransferFailed', reason: 'rejected' },
+        { type: TransferEventType.FAILED, reason: 'rejected' },
       ]);
     }
   });
@@ -60,11 +60,11 @@ describe('Transfer', () => {
   it('requests a refund only if a debited transfer times out', () => {
     expect(debited.expire(details.timeoutAt)).toBeNull();
     expect(pending.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
-      'TransferFailed',
+      TransferEventType.FAILED,
     ]);
     expect(debited.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
-      'TransferFailed',
-      'RefundRequested',
+      TransferEventType.FAILED,
+      TransferEventType.REFUND_REQUESTED,
     ]);
   });
 
