@@ -5,6 +5,8 @@ import {
   type TransferRepository,
 } from '../../domain/repositories/transfer.repository';
 
+const RECOVERY_BATCH_SIZE = 100;
+
 @Injectable()
 export class SagaTimeoutService {
   private readonly logger = new Logger(SagaTimeoutService.name);
@@ -17,7 +19,10 @@ export class SagaTimeoutService {
   @Cron(CronExpression.EVERY_10_SECONDS)
   async handleStuckTransfers(): Promise<void> {
     const now = new Date();
-    const transfers = await this.transferRepository.findStuckTransfers(now);
+    const transfers = await this.transferRepository.findStuckTransfers(
+      now,
+      RECOVERY_BATCH_SIZE,
+    );
     for (const transfer of transfers) {
       try {
         const expired = transfer.expire(now);

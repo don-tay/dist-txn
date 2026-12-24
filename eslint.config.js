@@ -5,18 +5,38 @@ import prettierConfig from 'eslint-config-prettier';
 export default tseslint.config(
   // Global ignores
   {
-    ignores: ['dist/**', 'node_modules/**', 'coverage/**'],
+    ignores: ['**/dist/**', '**/node_modules/**', '**/coverage/**'],
   },
 
   // Base ESLint recommended rules
   eslint.configs.recommended,
 
-  // TypeScript strict + stylistic rules
-  ...tseslint.configs.strictTypeChecked,
-  ...tseslint.configs.stylisticTypeChecked,
-
-  // TypeScript parser options
   {
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            ':function > AssignmentPattern, :function > :matches(ObjectPattern, ArrayPattern) AssignmentPattern, TSParameterProperty > AssignmentPattern',
+          message:
+            'Pass the argument explicitly instead of setting a default parameter.',
+        },
+        {
+          selector:
+            ':function > Identifier > TSTypeAnnotation > TSBooleanKeyword, TSParameterProperty > Identifier > TSTypeAnnotation > TSBooleanKeyword',
+          message: 'Pass boolean flags as named fields of an options object.',
+        },
+      ],
+    },
+  },
+
+  // Only TypeScript files belong to the TypeScript project.
+  {
+    files: ['**/*.ts'],
+    extends: [
+      ...tseslint.configs.strictTypeChecked,
+      ...tseslint.configs.stylisticTypeChecked,
+    ],
     languageOptions: {
       parserOptions: {
         projectService: true,

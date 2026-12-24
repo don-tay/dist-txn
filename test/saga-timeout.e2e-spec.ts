@@ -44,12 +44,13 @@ describe('Saga Timeout Recovery (e2e)', () => {
   const transactionConsumerGroup = `transaction-service-group-timeout-${testRunId}`;
   const walletConsumerGroup = `wallet-service-group-timeout-${testRunId}`;
 
+  const maxWaitMs = 5_000;
+  const pollIntervalMs = 50;
+
   // Helper to wait for transfer status with polling delay
   const waitForTransferStatus = async (
     transferId: string,
     expectedStatus: string,
-    maxWaitMs = 5000,
-    pollIntervalMs = 50,
   ): Promise<void> => {
     const startTime = Date.now();
     while (Date.now() - startTime < maxWaitMs) {
@@ -71,8 +72,6 @@ describe('Saga Timeout Recovery (e2e)', () => {
   const waitForBalance = async (
     walletId: string,
     expectedBalance: number,
-    maxWaitMs = 5000,
-    pollIntervalMs = 50,
   ): Promise<void> => {
     const startTime = Date.now();
     while (Date.now() - startTime < maxWaitMs) {

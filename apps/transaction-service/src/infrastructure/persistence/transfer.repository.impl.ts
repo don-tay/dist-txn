@@ -58,7 +58,7 @@ export class TransferRepositoryImpl implements TransferRepository {
     return entity ? Transfer.restore(entity) : null;
   }
 
-  async findStuckTransfers(now: Date, limit = 100): Promise<Transfer[]> {
+  async findStuckTransfers(now: Date, limit: number): Promise<Transfer[]> {
     const entities = await this.ormRepository.find({
       where: {
         status: In([TransferStatus.PENDING, TransferStatus.DEBITED]),

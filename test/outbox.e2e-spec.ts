@@ -43,9 +43,9 @@ describe('Outbox Pattern (e2e)', () => {
   const waitForSagaCompletion = async (
     transferId: string,
     expectedStatus: string,
-    maxWaitMs = 10000,
-    intervalMs = 100,
   ): Promise<void> => {
+    const maxWaitMs = 10_000;
+    const intervalMs = 100;
     const startTime = Date.now();
     while (Date.now() - startTime < maxWaitMs) {
       const response = await request(transactionApp.getHttpServer())
@@ -77,8 +77,8 @@ describe('Outbox Pattern (e2e)', () => {
   const waitForOutboxPublished = async (
     dataSource: DataSource,
     aggregateId: string,
-    maxWaitMs = 5000,
   ): Promise<void> => {
+    const maxWaitMs = 5_000;
     const startTime = Date.now();
     while (Date.now() - startTime < maxWaitMs) {
       const unpublished = await dataSource.query(
@@ -586,8 +586,8 @@ describe('Outbox Pattern (e2e)', () => {
       await waitForSagaCompletion(transferId, 'FAILED');
 
       // Verify all outbox entries are published (no orphaned unpublished entries)
-      await waitForOutboxPublished(transactionDataSource, transferId, 5000);
-      await waitForOutboxPublished(walletDataSource, transferId, 5000);
+      await waitForOutboxPublished(transactionDataSource, transferId);
+      await waitForOutboxPublished(walletDataSource, transferId);
     }, 30000);
   });
 });
