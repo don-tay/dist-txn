@@ -4,6 +4,7 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { type MicroserviceOptions, Transport } from '@nestjs/microservices';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
+import { WALLET_RESULT_RUN } from './infrastructure/messaging/kafka.constants';
 
 const logger = new Logger('TransactionService');
 
@@ -32,6 +33,7 @@ async function bootstrap(): Promise<void> {
   app.connectMicroservice<MicroserviceOptions>({
     transport: Transport.KAFKA,
     options: {
+      run: WALLET_RESULT_RUN,
       client: {
         clientId: 'transaction-service-consumer',
         brokers: [kafkaBroker],
@@ -43,6 +45,8 @@ async function bootstrap(): Promise<void> {
       },
       consumer: {
         groupId: 'transaction-service-group',
+        // Bound the next fetch after a paused credit partition resumes.
+        maxWaitTimeInMs: 250,
         // Faster rebalancing for local dev (default sessionTimeout is 30s)
         sessionTimeout: 6000,
         heartbeatInterval: 100,

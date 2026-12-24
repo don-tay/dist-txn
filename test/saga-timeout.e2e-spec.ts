@@ -7,6 +7,7 @@ import { DataSource } from 'typeorm';
 import request from 'supertest';
 import { v7 as uuidv7 } from 'uuid';
 import { AppModule as TransactionAppModule } from '../apps/transaction-service/src/app.module';
+import { WALLET_RESULT_RUN } from '../apps/transaction-service/src/infrastructure/messaging/kafka.constants';
 import { AppModule as WalletAppModule } from '../apps/wallet-service/src/app.module';
 import { SagaTimeoutService } from '../apps/transaction-service/src/application/services/saga-timeout.service';
 import { Transfer } from '../apps/transaction-service/src/domain/entities/transfer.entity';
@@ -110,6 +111,7 @@ describe('Saga Timeout Recovery (e2e)', () => {
     transactionApp.connectMicroservice<MicroserviceOptions>({
       transport: Transport.KAFKA,
       options: {
+        run: WALLET_RESULT_RUN,
         client: {
           clientId: 'transaction-service-consumer-timeout',
           brokers: [kafkaBroker],

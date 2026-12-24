@@ -12,7 +12,6 @@ import {
   Ctx,
   EventPattern,
   KafkaContext,
-  KafkaRetriableException,
   Payload,
 } from '@nestjs/microservices';
 import {
@@ -23,6 +22,8 @@ import type {
   Transfer,
   WalletTransition,
 } from '../../domain/entities/transfer.entity';
+
+const RETRY_DELAY_MS = 250;
 
 @Controller()
 export class KafkaEventHandler {
@@ -77,6 +78,7 @@ export class KafkaEventHandler {
   ): Promise<void> {
     await context.getHeartbeat()();
     this.logger.debug(`Received wallet.refunded: ${JSON.stringify(event)}`);
+    await this.commit(context, WalletResultAction.ACKNOWLEDGE);
   }
 
   private async applyWalletResult(
@@ -86,20 +88,46 @@ export class KafkaEventHandler {
   ): Promise<void> {
     await context.getHeartbeat()();
     const action = await this.transfers.applyWalletResult(transferId, apply);
+    await this.commit(context, action);
+  }
+
+  private async commit(
+    context: KafkaContext,
+    action: WalletResultAction,
+  ): Promise<void> {
+    const consumer = context.getConsumer();
+    const topic = context.getTopic();
+    const partition = context.getPartition();
+    const offset = context.getMessage().offset;
+    // Kafka stores the next offset to read. Pin retries even for a new group
+    // with no prior commit, so a restart cannot skip the first credit.
+    await consumer.commitOffsets([
+      {
+        topic,
+        partition,
+        offset:
+          action === WalletResultAction.RETRY
+            ? offset
+            : (BigInt(offset) + 1n).toString(),
+      },
+    ]);
     if (action === WalletResultAction.RETRY) {
-      // Kafka resumes at the committed offset. Keep this message as the next
-      // one even if the group restarts before its first successful delivery.
-      await context.getConsumer().commitOffsets([
-        {
-          topic: context.getTopic(),
-          partition: context.getPartition(),
-          offset: context.getMessage().offset,
-        },
-      ]);
-      // Waiting here would prevent this consumer from processing wallet.debited.
-      throw new KafkaRetriableException(
-        `Retry wallet result for transfer ${transferId}`,
-      );
+      // Seek discards the rest of this batch. Other partitions can still fetch
+      // wallet.debited while this one waits.
+      const target = [{ topic, partitions: [partition] }];
+      consumer.seek({ topic, partition, offset });
+      consumer.pause(target);
+      setTimeout(() => {
+        // KafkaJS retains pauses across rebalances, even while unassigned.
+        try {
+          consumer.resume(target);
+        } catch (error) {
+          // A stopped consumer cannot resume. Its successor uses the pinned offset.
+          this.logger.warn(
+            `Cannot resume ${topic}[${String(partition)}] at ${offset}: ${String(error)}`,
+          );
+        }
+      }, RETRY_DELAY_MS).unref();
     }
   }
 }
