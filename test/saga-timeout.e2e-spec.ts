@@ -9,6 +9,10 @@ import { v7 as uuidv7 } from 'uuid';
 import { AppModule as TransactionAppModule } from '../apps/transaction-service/src/app.module';
 import { AppModule as WalletAppModule } from '../apps/wallet-service/src/app.module';
 import { SagaTimeoutService } from '../apps/transaction-service/src/application/services/saga-timeout.service';
+import {
+  TRANSFER_REPOSITORY,
+  type TransferRepository,
+} from '../apps/transaction-service/src/domain/repositories/transfer.repository';
 
 /**
  * Saga Timeout E2E Tests
@@ -25,7 +29,7 @@ import { SagaTimeoutService } from '../apps/transaction-service/src/application/
  * - PostgreSQL running with wallet_db and transaction_db databases
  * - Kafka running on localhost:9092
  *
- * Run with: npm run test:e2e:timeout
+ * Run with: npm run test:e2e -- test/saga-timeout.e2e-spec.ts
  */
 describe('Saga Timeout Recovery (e2e)', () => {
   let transactionApp: INestApplication;
@@ -240,6 +244,35 @@ describe('Saga Timeout Recovery (e2e)', () => {
   });
 
   describe('DEBITED Timeout Recovery with Compensation', () => {
+    it('does not enqueue a refund when credit wins against a stale timeout', async () => {
+      const transferId = uuidv7();
+      const deadline = new Date(Date.now() + 60000);
+      await transactionDataSource.query(
+        `INSERT INTO transfers
+         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
+         VALUES ($1, $2, $3, 5000, 'DEBITED', $4, NOW(), NOW())`,
+        [transferId, uuidv7(), uuidv7(), deadline],
+      );
+
+      const repository =
+        transactionApp.get<TransferRepository>(TRANSFER_REPOSITORY);
+      const snapshot = await repository.findById(transferId);
+      const credit = snapshot?.recordCredit();
+      const timeout = snapshot?.expire(new Date(deadline.getTime() + 1));
+      if (!credit || !timeout)
+        throw new Error('Expected two competing changes');
+      expect(await repository.save(credit)).toBe(true);
+      expect(await repository.save(timeout)).toBe(false);
+      expect((await repository.findById(transferId))?.state.status).toBe(
+        'COMPLETED',
+      );
+      const events = await transactionDataSource.query(
+        'SELECT event_type FROM outbox WHERE aggregate_id = $1',
+        [transferId],
+      );
+      expect(events).toEqual([{ event_type: 'TransferCompleted' }]);
+    });
+
     it('should mark stuck DEBITED transfer as FAILED and trigger refund', async () => {
       // 1. Create sender wallet with balance (simulating post-debit state)
       const userId = uuidv7();

@@ -1,8 +1,3 @@
-import { Expose, plainToInstance } from 'class-transformer';
-
-/**
- * Enum representing the possible states of a transfer in the saga.
- */
 export enum TransferStatus {
   PENDING = 'PENDING',
   DEBITED = 'DEBITED',
@@ -10,59 +5,119 @@ export enum TransferStatus {
   FAILED = 'FAILED',
 }
 
-interface TransferProps {
+interface TransferDetails {
   readonly transferId: string;
   readonly senderWalletId: string;
   readonly receiverWalletId: string;
   readonly amount: number;
-  readonly status: TransferStatus;
-  readonly failureReason: string | null;
   readonly timeoutAt: Date;
   readonly createdAt: Date;
+}
+
+interface TransferState extends TransferDetails {
+  readonly status: TransferStatus;
+  readonly failureReason: string | null;
   readonly updatedAt: Date;
 }
 
-/**
- * Domain entity representing a transfer between two wallets.
- *
- * Encapsulates transfer identity, participants, amount, and saga state.
- * Use the static {@link Transfer.create} factory method for explicit instantiation.
- */
+type TransferEvent =
+  | { type: 'TransferInitiated' }
+  | { type: 'TransferCompleted' }
+  | { type: 'TransferFailed'; reason: string }
+  | { type: 'RefundRequested' };
+
 export class Transfer {
-  @Expose()
-  readonly transferId!: string;
+  private constructor(
+    readonly state: TransferState,
+    readonly previousStatus: TransferStatus | null,
+    readonly events: readonly TransferEvent[],
+  ) {}
 
-  @Expose()
-  readonly senderWalletId!: string;
+  static initiate(details: TransferDetails): Transfer {
+    if (details.senderWalletId === details.receiverWalletId) {
+      throw new Error('Sender and receiver wallets must be different');
+    }
+    if (!Number.isInteger(details.amount) || details.amount <= 0) {
+      throw new Error('Transfer amount must be a positive integer');
+    }
+    return new Transfer(
+      {
+        ...details,
+        status: TransferStatus.PENDING,
+        failureReason: null,
+        updatedAt: details.createdAt,
+      },
+      null,
+      [{ type: 'TransferInitiated' }],
+    );
+  }
 
-  @Expose()
-  readonly receiverWalletId!: string;
+  static restore(state: TransferState): Transfer {
+    return new Transfer(state, state.status, []);
+  }
 
-  @Expose()
-  readonly amount!: number;
+  recordDebit(): Transfer | null {
+    if (this.state.status !== TransferStatus.PENDING) return null;
+    return this.transition(TransferStatus.DEBITED, []);
+  }
 
-  @Expose()
-  readonly status!: TransferStatus;
+  recordCredit(): Transfer | null {
+    if (this.state.status !== TransferStatus.DEBITED) return null;
+    return this.transition(TransferStatus.COMPLETED, [
+      { type: 'TransferCompleted' },
+    ]);
+  }
 
-  @Expose()
-  readonly failureReason!: string | null;
+  rejectDebit(reason: string): Transfer | null {
+    if (this.state.status !== TransferStatus.PENDING) return null;
+    return this.fail(reason);
+  }
 
-  @Expose()
-  readonly timeoutAt!: Date;
+  rejectCredit(reason: string): Transfer | null {
+    if (this.state.status !== TransferStatus.DEBITED) return null;
+    // The wallet service already handles the refund on a credit rejection.
+    return this.fail(reason);
+  }
 
-  @Expose()
-  readonly createdAt!: Date;
+  expire(now: Date): Transfer | null {
+    if (now <= this.state.timeoutAt) return null;
+    switch (this.state.status) {
+      case TransferStatus.PENDING:
+        return this.fail(
+          'Saga timeout: debit not processed within timeout period',
+          now,
+        );
+      case TransferStatus.DEBITED:
+        return this.fail(
+          'Saga timeout: credit not processed within timeout period',
+          now,
+          true,
+        );
+      default:
+        return null;
+    }
+  }
 
-  @Expose()
-  readonly updatedAt!: Date;
+  private fail(
+    reason: string,
+    now = new Date(),
+    requestRefund = false,
+  ): Transfer {
+    const events: TransferEvent[] = [{ type: 'TransferFailed', reason }];
+    if (requestRefund) events.push({ type: 'RefundRequested' });
+    return this.transition(TransferStatus.FAILED, events, reason, now);
+  }
 
-  /**
-   * Factory method to create a new Transfer instance.
-   *
-   * @param props - The transfer properties
-   * @returns A new Transfer instance
-   */
-  static create(props: TransferProps): Transfer {
-    return plainToInstance(Transfer, props, { excludeExtraneousValues: true });
+  private transition(
+    status: TransferStatus,
+    events: TransferEvent[],
+    failureReason: string | null = null,
+    updatedAt = new Date(),
+  ): Transfer {
+    return new Transfer(
+      { ...this.state, status, failureReason, updatedAt },
+      this.state.status,
+      events,
+    );
   }
 }

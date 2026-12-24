@@ -1,0 +1,82 @@
+import { Transfer, TransferStatus } from './transfer.entity';
+
+const details = {
+  transferId: 'transfer',
+  senderWalletId: 'sender',
+  receiverWalletId: 'receiver',
+  amount: 500,
+  createdAt: new Date(0),
+  timeoutAt: new Date(1000),
+};
+const expiredAt = new Date(1001);
+
+describe('Transfer', () => {
+  const pending = Transfer.initiate(details);
+  const debited = pending.recordDebit();
+  if (!debited) throw new Error('Expected a pending transfer to accept debit');
+
+  it.each([0, -1, 1.5])('rejects amount %s', (amount) => {
+    expect(() => Transfer.initiate({ ...details, amount })).toThrow(
+      'positive integer',
+    );
+  });
+
+  it('rejects transfers to the same wallet', () => {
+    expect(() =>
+      Transfer.initiate({
+        ...details,
+        receiverWalletId: details.senderWalletId,
+      }),
+    ).toThrow('different');
+  });
+
+  it('records initiation once and only completes after debit', () => {
+    expect(pending.state.status).toBe(TransferStatus.PENDING);
+    expect(pending.events).toEqual([{ type: 'TransferInitiated' }]);
+    expect(Transfer.restore(pending.state).events).toEqual([]);
+    expect(pending.recordCredit()).toBeNull();
+    expect(pending.rejectCredit('late')).toBeNull();
+    expect(debited.state.status).toBe(TransferStatus.DEBITED);
+    expect(debited.events).toEqual([]);
+    expect(debited.recordDebit()).toBeNull();
+    expect(debited.rejectDebit('late')).toBeNull();
+    const completed = debited.recordCredit();
+    expect(completed?.state.status).toBe(TransferStatus.COMPLETED);
+    expect(completed?.events).toEqual([{ type: 'TransferCompleted' }]);
+  });
+
+  it('records the wallet rejection without requesting a second refund', () => {
+    for (const failed of [
+      pending.rejectDebit('rejected'),
+      debited.rejectCredit('rejected'),
+    ]) {
+      expect(failed?.state.failureReason).toBe('rejected');
+      expect(failed?.events).toEqual([
+        { type: 'TransferFailed', reason: 'rejected' },
+      ]);
+    }
+  });
+
+  it('requests a refund only if a debited transfer times out', () => {
+    expect(debited.expire(details.timeoutAt)).toBeNull();
+    expect(pending.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
+      'TransferFailed',
+    ]);
+    expect(debited.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
+      'TransferFailed',
+      'RefundRequested',
+    ]);
+  });
+
+  it.each([debited.recordCredit(), pending.rejectDebit('insufficient funds')])(
+    'ignores all late results after $state.status',
+    (transfer) => {
+      if (!transfer) throw new Error('Expected a terminal transfer');
+      expect(transfer.recordDebit()).toBeNull();
+      expect(transfer.rejectDebit('late')).toBeNull();
+      expect(transfer.recordCredit()).toBeNull();
+      expect(transfer.rejectCredit('late')).toBeNull();
+      expect(transfer.expire(expiredAt)).toBeNull();
+    },
+  );
+});
