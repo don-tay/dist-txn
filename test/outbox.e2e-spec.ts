@@ -187,15 +187,23 @@ describe('Outbox Pattern (e2e)', () => {
     await walletApp.close();
   }, 30000);
 
-  beforeEach(async () => {
-    // Clean up tables before each test
-    await transactionDataSource.query(
-      'TRUNCATE TABLE outbox, transfers CASCADE',
-    );
-    await walletDataSource.query(
-      'TRUNCATE TABLE outbox, wallet_ledger_entries, wallets, dead_letter_queue CASCADE',
-    );
-  });
+  // Each test uses unique wallet and transfer IDs. Truncating tables between
+  // tests can deadlock with a consumer finishing the previous transfer.
+  const waitForWalletEvent = async (
+    transferId: string,
+    eventType: 'WalletDebited' | 'WalletRefunded',
+  ): Promise<void> => {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const rows = await walletDataSource.query<{ event_type: string }[]>(
+        'SELECT event_type FROM outbox WHERE aggregate_id = $1 AND event_type = $2',
+        [transferId, eventType],
+      );
+      if (rows.length > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`Timed out waiting for ${eventType} for ${transferId}`);
+  };
 
   describe('Outbox Entry Creation', () => {
     it('should create outbox entry atomically with transfer creation', async () => {
@@ -287,7 +295,7 @@ describe('Outbox Pattern (e2e)', () => {
       const transferId = transferResponse.body.transferId as string;
 
       // 3. Wait for debit to occur (outbox entry to be created)
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await waitForWalletEvent(transferId, 'WalletDebited');
 
       // 4. Verify wallet service created outbox entry for WalletDebited
       const outboxEntries = await walletDataSource.query(
@@ -526,7 +534,7 @@ describe('Outbox Pattern (e2e)', () => {
       await waitForSagaCompletion(transferId, 'FAILED');
 
       // 5. Wait for refund to complete
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await waitForWalletEvent(transferId, 'WalletRefunded');
 
       // 6. Verify sender balance restored
       const senderAfter = await request(walletApp.getHttpServer())

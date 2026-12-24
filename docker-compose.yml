@@ -9,7 +9,7 @@ services:
     ports:
       - '5432:5432'
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
       - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U postgres']
@@ -19,7 +19,7 @@ services:
 
   # Zookeeper for Kafka
   zookeeper:
-    image: confluentinc/cp-zookeeper:7.4.0
+    image: confluentinc/cp-zookeeper:7.9.2
     container_name: dist-txn-zookeeper
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
@@ -34,7 +34,7 @@ services:
 
   # Kafka (using older stable version)
   kafka:
-    image: confluentinc/cp-kafka:7.4.0
+    image: confluentinc/cp-kafka:7.9.2
     container_name: dist-txn-kafka
     depends_on:
       zookeeper:

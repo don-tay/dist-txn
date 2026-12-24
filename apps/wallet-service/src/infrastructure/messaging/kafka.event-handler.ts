@@ -14,6 +14,7 @@ import {
 } from 'typescript-retry-decorator';
 import {
   KAFKA_TOPICS,
+  type KafkaTopic,
   LedgerEntryType,
   OutboxAggregateType,
   OutboxEventType,
@@ -58,7 +59,7 @@ export class KafkaEventHandler {
    * Handle transfer.initiated event - debit sender wallet.
    * Uses outbox pattern for reliable event publishing.
    */
-  @EventPattern(KAFKA_TOPICS.TRANSFER_INITIATED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.TRANSFER_INITIATED)
   async handleTransferInitiated(
     @Payload() event: TransferInitiatedEvent,
     @Ctx() context: KafkaContext,
@@ -120,7 +121,7 @@ export class KafkaEventHandler {
    * Handle wallet.debited event - credit receiver wallet.
    * Uses outbox pattern for reliable event publishing.
    */
-  @EventPattern(KAFKA_TOPICS.WALLET_DEBITED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_DEBITED)
   async handleWalletDebited(
     @Payload() event: WalletDebitedEvent,
     @Ctx() context: KafkaContext,
@@ -184,7 +185,7 @@ export class KafkaEventHandler {
    * Uses retry with exponential backoff, routing to DLQ after max retries.
    * Uses outbox pattern for reliable event publishing.
    */
-  @EventPattern(KAFKA_TOPICS.WALLET_CREDIT_FAILED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_CREDIT_FAILED)
   async handleWalletCreditFailed(
     @Payload() event: WalletCreditFailedEvent,
     @Ctx() context: KafkaContext,
