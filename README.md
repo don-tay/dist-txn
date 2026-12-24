@@ -29,30 +29,33 @@ dist-txn/
 
 ## Quick Start
 
-### 1. Start Infrastructure
+### 1. Install dependencies and build
+
+Use the Node.js version in `.nvmrc` (with nvm, run `nvm install`). The build compiles `@app/common` and both services.
 
 ```bash
-# Start PostgreSQL and Kafka
-npm run docker:up
-
-# View logs
-npm run docker:logs
+npm ci
+npm run build:all
 ```
 
-### 2. Install Dependencies
+### 2. Start local infrastructure
+
+PostgreSQL 18 stores the cluster under `/var/lib/postgresql`. If you have data from the old `/var/lib/postgresql/data` mount, back it up before recreating the container.
 
 ```bash
-npm install
+docker compose up -d --wait
 ```
 
-### 3. Run Services
+### 3. Run the services
+
+For the first start against **empty local databases**, enable schema synchronization as shown below. On subsequent starts, omit both environment variable assignments.
 
 ```bash
 # Terminal 1 - Transaction Service (port 3000)
-npm run start:transaction-service:dev
+TRANSACTION_DB_SYNCHRONIZE=true npm run start:transaction-service
 
 # Terminal 2 - Wallet Service (port 3001)
-npm run start:wallet-service:dev
+WALLET_DB_SYNCHRONIZE=true npm run start:wallet-service
 ```
 
 ### 4. Health Checks
@@ -89,11 +92,9 @@ npm run format:check
 
 ### Testing
 
-```bash
-# Unit tests
-npm run test
+Stop both application processes and leave Docker running. The end-to-end suite starts its own applications and **drops and recreates both configured database schemas**. Use disposable local databases only.
 
-# E2E tests
+```bash
 npm run test:e2e
 ```
 

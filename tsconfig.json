@@ -6,6 +6,7 @@
     "target": "ES2022",
 
     // Output
+    "rootDir": ".",
     "outDir": "./dist",
     "declaration": true,
     "declarationMap": true,
@@ -14,10 +15,10 @@
     "incremental": true,
 
     // Path Resolution
-    "baseUrl": "./",
+    "types": ["node", "jest"],
     "paths": {
-      "@app/common": ["libs/common/src"],
-      "@app/common/*": ["libs/common/src/*"]
+      "@app/common": ["./libs/common/src"],
+      "@app/common/*": ["./libs/common/src/*"]
     },
 
     // Interop

@@ -9,6 +9,7 @@ import { DataSource } from 'typeorm';
 import { v7 as uuidv7 } from 'uuid';
 import {
   KAFKA_TOPICS,
+  type KafkaTopic,
   OutboxAggregateType,
   OutboxEventType,
   type WalletDebitedEvent,
@@ -29,7 +30,7 @@ export class KafkaEventHandler {
 
   constructor(private readonly dataSource: DataSource) {}
 
-  @EventPattern(KAFKA_TOPICS.WALLET_DEBITED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_DEBITED)
   async handleWalletDebited(
     @Payload() event: WalletDebitedEvent,
     @Ctx() context: KafkaContext,
@@ -46,7 +47,7 @@ export class KafkaEventHandler {
     );
   }
 
-  @EventPattern(KAFKA_TOPICS.WALLET_DEBIT_FAILED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_DEBIT_FAILED)
   async handleWalletDebitFailed(
     @Payload() event: WalletDebitFailedEvent,
     @Ctx() context: KafkaContext,
@@ -72,7 +73,7 @@ export class KafkaEventHandler {
     );
   }
 
-  @EventPattern(KAFKA_TOPICS.WALLET_CREDITED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_CREDITED)
   async handleWalletCredited(
     @Payload() event: WalletCreditedEvent,
     @Ctx() context: KafkaContext,
@@ -97,7 +98,7 @@ export class KafkaEventHandler {
     );
   }
 
-  @EventPattern(KAFKA_TOPICS.WALLET_CREDIT_FAILED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_CREDIT_FAILED)
   async handleWalletCreditFailed(
     @Payload() event: WalletCreditFailedEvent,
     @Ctx() context: KafkaContext,
@@ -125,7 +126,7 @@ export class KafkaEventHandler {
     );
   }
 
-  @EventPattern(KAFKA_TOPICS.WALLET_REFUNDED)
+  @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_REFUNDED)
   async handleWalletRefunded(
     @Payload() event: WalletRefundedEvent,
     @Ctx() context: KafkaContext,
