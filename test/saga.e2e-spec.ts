@@ -37,9 +37,9 @@ describe('Transfer Saga (e2e)', () => {
   const waitForSagaCompletion = async (
     transferId: string,
     expectedStatus: string,
-    maxWaitMs = 10000,
-    intervalMs = 100,
   ): Promise<void> => {
+    const maxWaitMs = 10_000;
+    const intervalMs = 100;
     const startTime = Date.now();
     while (Date.now() - startTime < maxWaitMs) {
       const response = await request(transactionApp.getHttpServer())

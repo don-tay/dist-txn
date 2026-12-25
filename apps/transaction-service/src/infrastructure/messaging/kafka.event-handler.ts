@@ -1,49 +1,35 @@
-import { Controller, Logger } from '@nestjs/common';
-import {
-  EventPattern,
-  Payload,
-  Ctx,
-  KafkaContext,
-} from '@nestjs/microservices';
-import { DataSource } from 'typeorm';
-import { v7 as uuidv7 } from 'uuid';
 import {
   KAFKA_TOPICS,
   type KafkaTopic,
-  OutboxAggregateType,
-  OutboxEventType,
-  type WalletDebitedEvent,
-  type WalletDebitFailedEvent,
-  type WalletCreditedEvent,
   type WalletCreditFailedEvent,
+  type WalletCreditedEvent,
+  type WalletDebitFailedEvent,
+  type WalletDebitedEvent,
   type WalletRefundedEvent,
-  type TransferCompletedEvent,
-  type TransferFailedEvent,
 } from '@app/common';
-import { TransferStatus } from '../../domain/entities/transfer.entity';
-import { TransferOrmEntity } from '../persistence/transfer.orm-entity';
-import { OutboxOrmEntity } from '../persistence/outbox.orm-entity';
+import { Controller, Logger } from '@nestjs/common';
+import {
+  Ctx,
+  EventPattern,
+  KafkaContext,
+  Payload,
+} from '@nestjs/microservices';
+import { TransferService } from '../../application/services/transfer.service';
+import type { Transfer } from '../../domain/entities/transfer.entity';
 
 @Controller()
 export class KafkaEventHandler {
   private readonly logger = new Logger(KafkaEventHandler.name);
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(private readonly transfers: TransferService) {}
 
   @EventPattern<KafkaTopic>(KAFKA_TOPICS.WALLET_DEBITED)
   async handleWalletDebited(
     @Payload() event: WalletDebitedEvent,
     @Ctx() context: KafkaContext,
   ): Promise<void> {
-    this.logger.debug(`Received wallet.debited: ${JSON.stringify(event)}`);
-    const heartbeat = context.getHeartbeat();
-    await heartbeat();
-
-    // State transition: PENDING → DEBITED (no outbox event needed)
-    await this.updateTransferStatus(
-      event.transferId,
-      TransferStatus.PENDING,
-      TransferStatus.DEBITED,
+    await this.applyWalletResult(context, event.transferId, (transfer) =>
+      transfer.recordDebit(),
     );
   }
 
@@ -52,24 +38,8 @@ export class KafkaEventHandler {
     @Payload() event: WalletDebitFailedEvent,
     @Ctx() context: KafkaContext,
   ): Promise<void> {
-    this.logger.debug(`Received wallet.debit-failed: ${JSON.stringify(event)}`);
-    const heartbeat = context.getHeartbeat();
-    await heartbeat();
-
-    const failedEvent: TransferFailedEvent = {
-      transferId: event.transferId,
-      reason: event.reason,
-      timestamp: new Date().toISOString(),
-    };
-
-    // Atomic: PENDING → FAILED + outbox entry for transfer.failed
-    await this.updateStatusWithOutbox(
-      event.transferId,
-      TransferStatus.PENDING,
-      TransferStatus.FAILED,
-      event.reason,
-      OutboxEventType.TRANSFER_FAILED,
-      failedEvent as unknown as Record<string, unknown>,
+    await this.applyWalletResult(context, event.transferId, (transfer) =>
+      transfer.rejectDebit(event.reason),
     );
   }
 
@@ -78,23 +48,8 @@ export class KafkaEventHandler {
     @Payload() event: WalletCreditedEvent,
     @Ctx() context: KafkaContext,
   ): Promise<void> {
-    this.logger.debug(`Received wallet.credited: ${JSON.stringify(event)}`);
-    const heartbeat = context.getHeartbeat();
-    await heartbeat();
-
-    const completedEvent: TransferCompletedEvent = {
-      transferId: event.transferId,
-      timestamp: new Date().toISOString(),
-    };
-
-    // Atomic: DEBITED → COMPLETED + outbox entry for transfer.completed
-    await this.updateStatusWithOutbox(
-      event.transferId,
-      TransferStatus.DEBITED,
-      TransferStatus.COMPLETED,
-      null,
-      OutboxEventType.TRANSFER_COMPLETED,
-      completedEvent as unknown as Record<string, unknown>,
+    await this.applyWalletResult(context, event.transferId, (transfer) =>
+      transfer.recordCredit(),
     );
   }
 
@@ -103,26 +58,8 @@ export class KafkaEventHandler {
     @Payload() event: WalletCreditFailedEvent,
     @Ctx() context: KafkaContext,
   ): Promise<void> {
-    this.logger.debug(
-      `Received wallet.credit-failed: ${JSON.stringify(event)}`,
-    );
-    const heartbeat = context.getHeartbeat();
-    await heartbeat();
-
-    const failedEvent: TransferFailedEvent = {
-      transferId: event.transferId,
-      reason: event.reason,
-      timestamp: new Date().toISOString(),
-    };
-
-    // Atomic: DEBITED → FAILED + outbox entry for transfer.failed
-    await this.updateStatusWithOutbox(
-      event.transferId,
-      TransferStatus.DEBITED,
-      TransferStatus.FAILED,
-      event.reason,
-      OutboxEventType.TRANSFER_FAILED,
-      failedEvent as unknown as Record<string, unknown>,
+    await this.applyWalletResult(context, event.transferId, (transfer) =>
+      transfer.rejectCredit(event.reason),
     );
   }
 
@@ -131,85 +68,16 @@ export class KafkaEventHandler {
     @Payload() event: WalletRefundedEvent,
     @Ctx() context: KafkaContext,
   ): Promise<void> {
+    await context.getHeartbeat()();
     this.logger.debug(`Received wallet.refunded: ${JSON.stringify(event)}`);
-    // Transfer should already be FAILED from credit-failed handling
-    // This is logged for audit purposes
-    const heartbeat = context.getHeartbeat();
-    await heartbeat();
   }
 
-  /**
-   * Update transfer status without publishing an outbox event.
-   */
-  private async updateTransferStatus(
+  private async applyWalletResult(
+    context: KafkaContext,
     transferId: string,
-    expectedStatus: TransferStatus,
-    newStatus: TransferStatus,
-    failureReason?: string | null,
-  ): Promise<boolean> {
-    const result = await this.dataSource
-      .createQueryBuilder()
-      .update(TransferOrmEntity)
-      .set({
-        status: newStatus,
-        failureReason: failureReason ?? null,
-        updatedAt: new Date(),
-      })
-      .where('transferId = :transferId AND status = :expectedStatus', {
-        transferId,
-        expectedStatus,
-      })
-      .execute();
-
-    return (result.affected ?? 0) > 0;
-  }
-
-  /**
-   * Atomically update transfer status and write outbox entry.
-   */
-  private async updateStatusWithOutbox(
-    transferId: string,
-    expectedStatus: TransferStatus,
-    newStatus: TransferStatus,
-    failureReason: string | null,
-    eventType: OutboxEventType,
-    eventPayload: Record<string, unknown>,
+    apply: (transfer: Transfer) => Transfer | null,
   ): Promise<void> {
-    await this.dataSource.transaction(async (manager) => {
-      const transferRepo = manager.getRepository(TransferOrmEntity);
-      const outboxRepo = manager.getRepository(OutboxOrmEntity);
-
-      // Atomic status update with optimistic lock
-      const result = await transferRepo
-        .createQueryBuilder()
-        .update(TransferOrmEntity)
-        .set({
-          status: newStatus,
-          failureReason: failureReason ?? null,
-          updatedAt: new Date(),
-        })
-        .where('transfer_id = :transferId AND status = :expectedStatus', {
-          transferId,
-          expectedStatus,
-        })
-        .execute();
-
-      // Only write outbox if status was actually updated
-      if ((result.affected ?? 0) > 0) {
-        const outboxEntry = outboxRepo.create({
-          id: uuidv7(),
-          aggregateType: OutboxAggregateType.TRANSFER,
-          aggregateId: transferId,
-          eventType,
-          payload: eventPayload,
-          createdAt: new Date(),
-          publishedAt: null,
-        });
-        await outboxRepo.save(outboxEntry);
-        this.logger.debug(
-          `Created outbox entry ${eventType} for transfer ${transferId}`,
-        );
-      }
-    });
+    await context.getHeartbeat()();
+    await this.transfers.applyWalletResult(transferId, apply);
   }
 }

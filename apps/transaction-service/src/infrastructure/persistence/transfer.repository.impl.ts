@@ -1,15 +1,22 @@
+import {
+  OutboxAggregateType,
+  OutboxEventType,
+  type TransferCompletedEvent,
+  type TransferFailedEvent,
+  type TransferInitiatedEvent,
+  type WalletCreditFailedEvent,
+} from '@app/common';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan, In } from 'typeorm';
-import { plainToInstance } from 'class-transformer';
+import { In, LessThan, Repository } from 'typeorm';
+import { v7 as uuidv7 } from 'uuid';
 import {
   Transfer,
+  TransferEventType,
   TransferStatus,
 } from '../../domain/entities/transfer.entity';
-import type {
-  TransferRepository,
-  StuckTransfer,
-} from '../../domain/repositories/transfer.repository';
+import type { TransferRepository } from '../../domain/repositories/transfer.repository';
+import { OutboxOrmEntity } from './outbox.orm-entity';
 import { TransferOrmEntity } from './transfer.orm-entity';
 
 @Injectable()
@@ -19,63 +26,41 @@ export class TransferRepositoryImpl implements TransferRepository {
     private readonly ormRepository: Repository<TransferOrmEntity>,
   ) {}
 
-  async save(transfer: Transfer): Promise<Transfer> {
-    const ormEntity = plainToInstance(TransferOrmEntity, transfer, {
-      excludeExtraneousValues: true,
+  async save(transfer: Transfer): Promise<boolean> {
+    const { state, previousStatus } = transfer;
+    if (previousStatus === state.status) return false;
+
+    return this.ormRepository.manager.transaction(async (manager) => {
+      const transfers = manager.getRepository(TransferOrmEntity);
+      if (previousStatus === null) {
+        await transfers.insert(state);
+      } else {
+        // A timeout and a wallet result can both act on the same snapshot.
+        // Only the winner may enqueue its events.
+        const { transferId, status, failureReason, updatedAt } = state;
+        const result = await transfers.update(
+          { transferId, status: previousStatus },
+          { status, failureReason, updatedAt },
+        );
+        if (result.affected !== 1) return false;
+      }
+
+      if (transfer.events.length) {
+        await manager
+          .getRepository(OutboxOrmEntity)
+          .insert(outboxEntries(transfer));
+      }
+      return true;
     });
-    const saved = await this.ormRepository.save(ormEntity);
-    return plainToInstance(Transfer, saved, { excludeExtraneousValues: true });
   }
 
   async findById(transferId: string): Promise<Transfer | null> {
-    const entity = await this.ormRepository.findOne({
-      where: { transferId },
-    });
-    return entity
-      ? plainToInstance(Transfer, entity, { excludeExtraneousValues: true })
-      : null;
+    const entity = await this.ormRepository.findOneBy({ transferId });
+    return entity ? Transfer.restore(entity) : null;
   }
 
-  async updateStatus(
-    transferId: string,
-    expectedStatus: TransferStatus,
-    newStatus: TransferStatus,
-    failureReason?: string | null,
-  ): Promise<Transfer | null> {
-    // Atomic update with optimistic state machine validation
-    // Only transitions from expectedStatus → newStatus are allowed
-    const updateResult = await this.ormRepository
-      .createQueryBuilder()
-      .update(TransferOrmEntity)
-      .set({
-        status: newStatus,
-        failureReason: failureReason ?? null,
-        updatedAt: new Date(),
-      })
-      .where('transferId = :transferId AND status = :expectedStatus', {
-        transferId,
-        expectedStatus,
-      })
-      .execute();
-
-    if (updateResult.affected === 0) {
-      // Either transfer not found OR already in different state (idempotent)
-      return null;
-    }
-
-    const updatedEntity = await this.ormRepository.findOne({
-      where: { transferId },
-    });
-    return updatedEntity
-      ? plainToInstance(Transfer, updatedEntity, {
-          excludeExtraneousValues: true,
-        })
-      : null;
-  }
-
-  async findStuckTransfers(limit = 100): Promise<StuckTransfer[]> {
-    const now = new Date();
-    const stuckEntities = await this.ormRepository.find({
+  async findStuckTransfers(now: Date, limit: number): Promise<Transfer[]> {
+    const entities = await this.ormRepository.find({
       where: {
         status: In([TransferStatus.PENDING, TransferStatus.DEBITED]),
         timeoutAt: LessThan(now),
@@ -83,13 +68,62 @@ export class TransferRepositoryImpl implements TransferRepository {
       take: limit,
       order: { timeoutAt: 'ASC' },
     });
-
-    return stuckEntities.map((entity) => ({
-      transfer: plainToInstance(Transfer, entity, {
-        excludeExtraneousValues: true,
-      }),
-      receiverWalletId: entity.receiverWalletId,
-      amount: entity.amount,
-    }));
+    return entities.map((entity) => Transfer.restore(entity));
   }
+}
+
+function outboxEntries(transfer: Transfer) {
+  const { transferId, senderWalletId, receiverWalletId, amount, updatedAt } =
+    transfer.state;
+  const common = { transferId, timestamp: updatedAt.toISOString() };
+  return transfer.events.map((event) => {
+    const entry = {
+      id: uuidv7(),
+      aggregateType: OutboxAggregateType.TRANSFER,
+      aggregateId: transferId,
+      createdAt: updatedAt,
+      publishedAt: null,
+    };
+    switch (event.type) {
+      case TransferEventType.INITIATED:
+        return {
+          ...entry,
+          eventType: OutboxEventType.TRANSFER_INITIATED,
+          payload: {
+            ...common,
+            senderWalletId,
+            receiverWalletId,
+            amount,
+          } satisfies TransferInitiatedEvent,
+        };
+      case TransferEventType.COMPLETED:
+        return {
+          ...entry,
+          eventType: OutboxEventType.TRANSFER_COMPLETED,
+          payload: common satisfies TransferCompletedEvent,
+        };
+      case TransferEventType.FAILED:
+        return {
+          ...entry,
+          eventType: OutboxEventType.TRANSFER_FAILED,
+          payload: {
+            ...common,
+            reason: event.reason,
+          } satisfies TransferFailedEvent,
+        };
+      case TransferEventType.REFUND_REQUESTED:
+        // The wallet consumer uses the existing credit-failed topic for compensation.
+        return {
+          ...entry,
+          eventType: OutboxEventType.WALLET_CREDIT_FAILED,
+          payload: {
+            ...common,
+            walletId: receiverWalletId,
+            senderWalletId,
+            amount,
+            reason: 'Saga timeout: triggering compensation',
+          } satisfies WalletCreditFailedEvent,
+        };
+    }
+  });
 }

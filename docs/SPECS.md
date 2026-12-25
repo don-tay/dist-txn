@@ -208,6 +208,7 @@ return Object.assign(new WalletOrmEntity(), {
 - Initiate transfer (saga trigger)
 - Query transfer status
 - Track saga state machine (PENDING -> DEBITED -> COMPLETED / FAILED)
+  - Kafka does not order events across topics, so a credit result may arrive before `wallet.debited`. It proves the debit committed, so it moves PENDING directly to COMPLETED or FAILED. The late `wallet.debited` is ignored.
 
 ### Saga Events (Choreography)
 
@@ -498,7 +499,7 @@ const SAGA_TIMEOUT_MS = 60_000; // 1 minute for learning; production would be lo
 
 | Current Status | Timeout Action | Rationale |
 |----------------|----------------|-----------|
-| `PENDING` | → `FAILED` | Debit never happened, safe to fail |
+| `PENDING` | → `FAILED` | No debit recorded. A delayed `wallet.debited` or credit result can still arrive after this |
 | `DEBITED` | → Trigger compensation | Must refund sender |
 
 **Scheduled Job**:
