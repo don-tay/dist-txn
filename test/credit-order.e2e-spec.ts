@@ -3,7 +3,7 @@ import { jest } from '@jest/globals';
 import type { INestApplication } from '@nestjs/common';
 import { type MicroserviceOptions, Transport } from '@nestjs/microservices';
 import { Test } from '@nestjs/testing';
-import type { Consumer } from 'kafkajs';
+import type { Consumer, Producer } from 'kafkajs';
 import { DataSource } from 'typeorm';
 import { v7 as uuidv7 } from 'uuid';
 import { AppModule } from '../apps/transaction-service/src/app.module';
@@ -13,27 +13,15 @@ import {
   TRANSFER_REPOSITORY,
   type TransferRepository,
 } from '../apps/transaction-service/src/domain/repositories/transfer.repository';
-import { WALLET_RESULT_RUN } from '../apps/transaction-service/src/infrastructure/messaging/kafka.constants';
-import { KafkaProducerService } from '../apps/transaction-service/src/infrastructure/messaging/kafka.producer.service';
-
-async function waitFor(
-  condition: () => boolean | Promise<boolean>,
-): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (!(await condition())) {
-    if (Date.now() >= deadline)
-      throw new Error('Timed out waiting for wallet result');
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
 
 // Only start the transaction consumer so the test controls wallet message order.
 describe('Credit before debit (e2e)', () => {
   let app: INestApplication;
-  let consumer: Consumer;
-  const groupId = `credit-order-${uuidv7()}`;
+  let producer: Producer;
+  let service: TransferService;
+  let repository: TransferRepository;
 
-  async function startConsumer() {
+  beforeAll(async () => {
     const module = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -41,14 +29,12 @@ describe('Credit before debit (e2e)', () => {
     const server = app.connectMicroservice<MicroserviceOptions>({
       transport: Transport.KAFKA,
       options: {
-        run: WALLET_RESULT_RUN,
         client: {
           brokers: [process.env['KAFKA_BROKER'] ?? 'localhost:9092'],
           retry: { initialRetryTime: 100, retries: 5 },
         },
         consumer: {
-          groupId,
-          maxWaitTimeInMs: 250,
+          groupId: `credit-order-${uuidv7()}`,
           sessionTimeout: 6000,
           heartbeatInterval: 100,
           rebalanceTimeout: 5000,
@@ -57,63 +43,69 @@ describe('Credit before debit (e2e)', () => {
     });
     await app.startAllMicroservices();
     await app.init();
-    [, consumer] = server.unwrap<[unknown, Consumer, unknown]>();
-  }
-
-  beforeAll(startConsumer, 60000);
+    [, , producer] = server.unwrap<[unknown, Consumer, Producer]>();
+    service = app.get(TransferService);
+    repository = app.get<TransferRepository>(TRANSFER_REPOSITORY);
+  }, 60000);
 
   afterAll(async () => {
     await app.close();
   }, 30000);
 
-  it('reloads the transfer on redelivery after a conditional save loses a race', async () => {
-    const service = app.get(TransferService);
-    const senderWalletId = uuidv7();
-    const receiverWalletId = uuidv7();
-    const amount = 500;
+  async function createTransfer(): Promise<string> {
     const { transferId } = await service.createTransfer(
-      senderWalletId,
-      receiverWalletId,
-      amount,
+      uuidv7(),
+      uuidv7(),
+      500,
     );
-    await service.applyWalletResult(transferId, (transfer) =>
-      transfer.recordDebit(),
-    );
-    const repository = app.get<TransferRepository>(TRANSFER_REPOSITORY);
-    const find = repository.findById.bind(repository);
-    const read = jest.spyOn(repository, 'findById');
-    const persist = repository.save.bind(repository);
-    let conflict = true;
-    const save = jest
-      .spyOn(repository, 'save')
-      .mockImplementation(async (transfer) => {
-        if (transfer.state.transferId === transferId && conflict) {
-          conflict = false;
-          return false;
-        }
-        return persist(transfer);
-      });
-    try {
-      app
-        .get(KafkaProducerService)
-        .publish(KAFKA_TOPICS.WALLET_CREDITED, transferId, {
-          transferId,
-          walletId: receiverWalletId,
-          amount,
-          timestamp: new Date().toISOString(),
-        });
-      await waitFor(
-        async () =>
-          (await find(transferId))?.state.status === TransferStatus.COMPLETED,
+    return transferId;
+  }
+
+  // A fixed partition guarantees that messages in one topic share an order.
+  async function send(topic: string, transferIds: string[]): Promise<void> {
+    await producer.send({
+      topic,
+      messages: transferIds.map((transferId) => ({
+        key: transferId,
+        partition: 0,
+        value: JSON.stringify({ transferId, reason: 'Credit rejected' }),
+      })),
+    });
+  }
+
+  async function statusOf(
+    transferId: string,
+  ): Promise<TransferStatus | undefined> {
+    const [row] = await app
+      .get(DataSource)
+      .query<{ status: TransferStatus }[]>(
+        'SELECT status FROM transfers WHERE transfer_id = $1',
+        [transferId],
       );
-      expect(
-        read.mock.calls.filter(([id]) => id === transferId).length,
-      ).toBeGreaterThanOrEqual(2);
-    } finally {
-      save.mockRestore();
-      read.mockRestore();
+    return row?.status;
+  }
+
+  async function waitForStatus(
+    transferId: string,
+    status: TransferStatus,
+  ): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    while ((await statusOf(transferId)) !== status) {
+      if (Date.now() >= deadline)
+        throw new Error(`Timed out waiting for ${transferId} to be ${status}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
-  }, 15000);
+  }
+
+  async function resultEvents(transferId: string): Promise<string[]> {
+    const rows = await app
+      .get(DataSource)
+      .query<{ event_type: string }[]>(
+        'SELECT event_type FROM outbox WHERE aggregate_id = $1 AND event_type <> $2',
+        [transferId, OutboxEventType.TRANSFER_INITIATED],
+      );
+    return rows.map((row) => row.event_type);
+  }
 
   it.each([
     [
@@ -127,102 +119,83 @@ describe('Credit before debit (e2e)', () => {
       OutboxEventType.TRANSFER_FAILED,
     ],
   ])(
-    'replays %s after the debit arrives',
+    'settles %s before the debit arrives and ignores the late debit',
     async (topic, status, eventType) => {
-      const senderWalletId = uuidv7();
-      const receiverWalletId = uuidv7();
-      const amount = 500;
-      const service = app.get(TransferService);
-      const { transferId } = await service.createTransfer(
-        senderWalletId,
-        receiverWalletId,
-        amount,
-      );
-      const producer = app.get(KafkaProducerService);
-      const repository = app.get<TransferRepository>(TRANSFER_REPOSITORY);
-      const find = repository.findById.bind(repository);
-      const common = {
-        transferId,
-        amount,
-        timestamp: new Date().toISOString(),
-      };
+      const transferId = await createTransfer();
+      await send(topic, [transferId]);
+      await waitForStatus(transferId, status);
 
-      const pause = jest.spyOn(consumer, 'pause');
-      try {
-        producer.publish(topic, transferId, {
-          ...common,
-          walletId: receiverWalletId,
-          ...(topic === KAFKA_TOPICS.WALLET_CREDIT_FAILED
-            ? { senderWalletId, reason: 'Credit rejected' }
-            : {}),
-        });
-        await waitFor(() => pause.mock.calls.length >= 2);
-        expect(pause).toHaveBeenCalledWith([
-          { topic, partitions: [expect.any(Number)] },
-        ]);
-        expect((await find(transferId))?.state.status).toBe(
-          TransferStatus.PENDING,
-        );
-        producer.publish(KAFKA_TOPICS.WALLET_DEBITED, transferId, {
-          ...common,
-          walletId: senderWalletId,
-          receiverWalletId,
-        });
-        await waitFor(
-          async () => (await find(transferId))?.state.status === status,
-        );
-        const events = await app
-          .get(DataSource)
-          .query(
-            'SELECT event_type FROM outbox WHERE aggregate_id = $1 AND event_type <> $2',
-            [transferId, OutboxEventType.TRANSFER_INITIATED],
-          );
-        expect(events).toEqual([{ event_type: eventType }]);
-      } finally {
-        pause.mockRestore();
-      }
+      // The second debit shows that the late one ahead of it was handled.
+      const marker = await createTransfer();
+      await send(KAFKA_TOPICS.WALLET_DEBITED, [transferId, marker]);
+      await waitForStatus(marker, TransferStatus.DEBITED);
+      expect(await statusOf(transferId)).toBe(status);
+      expect(await resultEvents(transferId)).toEqual([eventType]);
     },
     25000,
   );
 
-  it('processes unrelated debits and retains an early credit across restart', async () => {
-    const service = app.get(TransferService);
-    const sender = uuidv7();
-    const receiver = uuidv7();
-    const { transferId } = await service.createTransfer(sender, receiver, 500);
-    const other = await service.createTransfer(sender, receiver, 500);
-    const producer = app.get(KafkaProducerService);
-    const common = { amount: 500, timestamp: new Date().toISOString() };
-    const debit = { ...common, walletId: sender, receiverWalletId: receiver };
-    producer.publish(KAFKA_TOPICS.WALLET_CREDITED, transferId, {
-      ...common,
-      transferId,
-      walletId: receiver,
-    });
-    await waitFor(() =>
-      consumer.paused().some((p) => p.topic === KAFKA_TOPICS.WALLET_CREDITED),
+  it('does not hold up an unrelated credit behind an early one', async () => {
+    const early = await createTransfer();
+    const debited = await createTransfer();
+    await service.applyWalletResult(debited, (transfer) =>
+      transfer.recordDebit(),
     );
-    producer.publish(KAFKA_TOPICS.WALLET_DEBITED, other.transferId, {
-      ...debit,
-      transferId: other.transferId,
-    });
-    const statusOf = async (id: string) =>
-      (await app.get<TransferRepository>(TRANSFER_REPOSITORY).findById(id))
-        ?.state.status;
-    await waitFor(
-      async () => (await statusOf(other.transferId)) === TransferStatus.DEBITED,
-    );
-    expect(await statusOf(transferId)).toBe(TransferStatus.PENDING);
-    await app.close();
-    await startConsumer();
-    app
-      .get(KafkaProducerService)
-      .publish(KAFKA_TOPICS.WALLET_DEBITED, transferId, {
-        ...debit,
-        transferId,
+    await send(KAFKA_TOPICS.WALLET_CREDITED, [early, debited]);
+    await waitForStatus(debited, TransferStatus.COMPLETED);
+    expect(await statusOf(early)).toBe(TransferStatus.COMPLETED);
+    for (const transferId of [early, debited]) {
+      expect(await resultEvents(transferId)).toEqual([
+        OutboxEventType.TRANSFER_COMPLETED,
+      ]);
+    }
+  }, 15000);
+
+  it('re-evaluates a credit when the debit commits first', async () => {
+    const transferId = await createTransfer();
+    const persist = repository.save.bind(repository);
+    const save = jest
+      .spyOn(repository, 'save')
+      .mockImplementationOnce(async (credit) => {
+        const pending = await repository.findById(transferId);
+        const debit = pending?.recordDebit();
+        if (!debit) throw new Error('Expected a pending transfer');
+        expect(await persist(debit)).toBe(true);
+        return persist(credit);
       });
-    await waitFor(
-      async () => (await statusOf(transferId)) === TransferStatus.COMPLETED,
-    );
-  }, 60000);
+    try {
+      await service.applyWalletResult(transferId, (transfer) =>
+        transfer.recordCredit(),
+      );
+      expect(save).toHaveBeenCalledTimes(2);
+    } finally {
+      save.mockRestore();
+    }
+    expect(await statusOf(transferId)).toBe(TransferStatus.COMPLETED);
+    expect(await resultEvents(transferId)).toEqual([
+      OutboxEventType.TRANSFER_COMPLETED,
+    ]);
+  });
+
+  it('redelivers a credit after a database error', async () => {
+    // A new group starts at the latest offset until its first commit.
+    const first = await createTransfer();
+    await send(KAFKA_TOPICS.WALLET_CREDITED, [first]);
+    await waitForStatus(first, TransferStatus.COMPLETED);
+
+    const transferId = await createTransfer();
+    const find = jest
+      .spyOn(repository, 'findById')
+      .mockRejectedValueOnce(new Error('Database unavailable'));
+    try {
+      await send(KAFKA_TOPICS.WALLET_CREDITED, [transferId]);
+      await waitForStatus(transferId, TransferStatus.COMPLETED);
+      expect(find.mock.calls).toEqual([[transferId], [transferId]]);
+    } finally {
+      find.mockRestore();
+    }
+    expect(await resultEvents(transferId)).toEqual([
+      OutboxEventType.TRANSFER_COMPLETED,
+    ]);
+  }, 25000);
 });

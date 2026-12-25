@@ -33,13 +33,6 @@ type TransferEvent =
   | { type: TransferEventType.FAILED; reason: string }
   | { type: TransferEventType.REFUND_REQUESTED };
 
-export enum WalletResult {
-  IGNORED = 'IGNORED',
-  AWAITING_DEBIT = 'AWAITING_DEBIT',
-}
-
-export type WalletTransition = Transfer | WalletResult;
-
 export class Transfer {
   private constructor(
     readonly state: TransferState,
@@ -70,17 +63,13 @@ export class Transfer {
     return new Transfer(state, state.status, []);
   }
 
-  recordDebit(): WalletTransition {
-    if (this.state.status !== TransferStatus.PENDING)
-      return WalletResult.IGNORED;
+  recordDebit(): Transfer | null {
+    if (this.state.status !== TransferStatus.PENDING) return null;
     return this.transition(TransferStatus.DEBITED, [], null, new Date());
   }
 
-  recordCredit(): WalletTransition {
-    if (this.state.status === TransferStatus.PENDING)
-      return WalletResult.AWAITING_DEBIT;
-    if (this.state.status !== TransferStatus.DEBITED)
-      return WalletResult.IGNORED;
+  recordCredit(): Transfer | null {
+    if (!this.canSettleCredit()) return null;
     return this.transition(
       TransferStatus.COMPLETED,
       [{ type: TransferEventType.COMPLETED }],
@@ -89,17 +78,13 @@ export class Transfer {
     );
   }
 
-  rejectDebit(reason: string): WalletTransition {
-    if (this.state.status !== TransferStatus.PENDING)
-      return WalletResult.IGNORED;
+  rejectDebit(reason: string): Transfer | null {
+    if (this.state.status !== TransferStatus.PENDING) return null;
     return this.fail({ reason, now: new Date(), requestRefund: false });
   }
 
-  rejectCredit(reason: string): WalletTransition {
-    if (this.state.status === TransferStatus.PENDING)
-      return WalletResult.AWAITING_DEBIT;
-    if (this.state.status !== TransferStatus.DEBITED)
-      return WalletResult.IGNORED;
+  rejectCredit(reason: string): Transfer | null {
+    if (!this.canSettleCredit()) return null;
     // The wallet service already handles the refund on a credit rejection.
     return this.fail({ reason, now: new Date(), requestRefund: false });
   }
@@ -122,6 +107,15 @@ export class Transfer {
       default:
         return null;
     }
+  }
+
+  private canSettleCredit(): boolean {
+    // Wallets only attempt a credit after the debit commits, so a credit result
+    // proves the debit even if wallet.debited has not been processed yet.
+    return (
+      this.state.status === TransferStatus.PENDING ||
+      this.state.status === TransferStatus.DEBITED
+    );
   }
 
   private fail(args: {
