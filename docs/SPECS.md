@@ -477,7 +477,11 @@ interface DlqMessage {
 
 ### Phase 6: Saga Timeout & Stuck State Recovery
 
-**Problem**: If `wallet.debited` is published but `wallet.credited`/`wallet.credit-failed` is never received (network partition, consumer crash), the transfer stays in `DEBITED` forever.
+**Current protocol:** [Wallet-owned timeout recovery](TIMEOUT_RECOVERY.md).
+Timeouts request reconciliation; they never directly fail a transfer or request
+a refund based solely on the transaction service's snapshot.
+
+**Problem**: If `wallet.debited` is published but `wallet.credited`/`wallet.credit-failed` is never received (network partition, consumer crash), the transfer can stay in `DEBITED`. A delayed notification does not prove the wallet operation failed.
 
 **Systems Concepts**:
 - Distributed state machine design
@@ -499,8 +503,8 @@ const SAGA_TIMEOUT_MS = 60_000; // 1 minute for learning; production would be lo
 
 | Current Status | Timeout Action | Rationale |
 |----------------|----------------|-----------|
-| `PENDING` | → `FAILED` | No debit recorded. A delayed `wallet.debited` or credit result can still arrive after this |
-| `DEBITED` | → Trigger compensation | Must refund sender |
+| `PENDING` | Request wallet recovery | Wallet atomically cancels a not-yet-started transfer or confirms its actual outcome |
+| `DEBITED` | Request wallet recovery | Wallet serializes credit against cancellation; only a debit without credit may be refunded |
 
 **Scheduled Job**:
 ```sql
@@ -511,8 +515,9 @@ WHERE status IN ('PENDING', 'DEBITED')
 ```
 
 **Success Criteria**:
-- Transfers stuck in `DEBITED` for > timeout are auto-compensated
-- Transfers stuck in `PENDING` are marked `FAILED`
+- Overdue transfers remain nonterminal until the wallet confirms completion or cancellation
+- Cancelled transfers cannot debit or credit when delayed messages arrive
+- A credited transfer is never refunded by timeout recovery
 - Manual test: kill Wallet Service mid-saga, observe timeout recovery
 
 ---

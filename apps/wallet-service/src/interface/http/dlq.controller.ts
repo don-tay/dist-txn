@@ -6,7 +6,6 @@ import {
   Query,
   NotFoundException,
   Logger,
-  Inject,
   HttpCode,
   HttpStatus,
   ParseEnumPipe,
@@ -17,20 +16,9 @@ import {
   DeadLetterStatus,
   DeadLetter,
 } from '../../domain/entities/dead-letter.entity';
-import {
-  WALLET_REPOSITORY,
-  type WalletRepository,
-} from '../../domain/repositories/wallet.repository';
-import {
-  KAFKA_TOPICS,
-  LedgerEntryType,
-  OutboxAggregateType,
-  OutboxEventType,
-  generateRefundTransactionId,
-  type WalletCreditFailedEvent,
-  type WalletRefundedEvent,
-} from '@app/common';
+import { KAFKA_TOPICS, type WalletCreditFailedEvent } from '@app/common';
 import { DlqEntryResponseDto } from '../../application/dtos/dlq-response.dto';
+import { WalletTransferService } from '../../application/services/wallet-transfer.service';
 
 /**
  * Admin controller for Dead Letter Queue operations.
@@ -41,8 +29,7 @@ export class DlqController {
 
   constructor(
     private readonly dlqService: DlqService,
-    @Inject(WALLET_REPOSITORY)
-    private readonly walletRepository: WalletRepository,
+    private readonly transfers: WalletTransferService,
   ) {}
 
   /**
@@ -120,49 +107,12 @@ export class DlqController {
   private async handleReplay(entry: DeadLetter): Promise<void> {
     switch (entry.originalTopic) {
       case KAFKA_TOPICS.WALLET_CREDIT_FAILED:
-        await this.replayCreditFailedRefund(
+        await this.transfers.refund(
           entry.originalPayload as unknown as WalletCreditFailedEvent,
         );
         break;
       default:
         throw new Error(`Unsupported topic for replay: ${entry.originalTopic}`);
     }
-  }
-
-  /**
-   * Replay a failed refund from a credit-failed event.
-   * Uses outbox pattern for reliable event publishing.
-   */
-  private async replayCreditFailedRefund(
-    event: WalletCreditFailedEvent,
-  ): Promise<void> {
-    const refundTransactionId = generateRefundTransactionId(event.transferId);
-
-    // Build refund event for outbox
-    const refundedEvent: WalletRefundedEvent = {
-      transferId: event.transferId,
-      walletId: event.senderWalletId,
-      amount: event.amount,
-      timestamp: new Date().toISOString(),
-    };
-
-    // Atomically update wallet balance and write to outbox
-    const result = await this.walletRepository.updateBalanceWithLedger(
-      event.senderWalletId,
-      refundTransactionId,
-      event.amount,
-      LedgerEntryType.REFUND,
-      {
-        aggregateType: OutboxAggregateType.WALLET,
-        aggregateId: event.transferId,
-        eventType: OutboxEventType.WALLET_REFUNDED,
-        payload: refundedEvent as unknown as Record<string, unknown>,
-      },
-    );
-
-    this.logger.log(
-      `Refund replay successful: wallet=${event.senderWalletId}, ` +
-        `newBalance=${String(result.wallet.balance)}`,
-    );
   }
 }

@@ -13,6 +13,7 @@ import { WalletOrmEntity } from './infrastructure/persistence/wallet.orm-entity'
 import { WalletLedgerEntryOrmEntity } from './infrastructure/persistence/wallet-ledger-entry.orm-entity';
 import { DeadLetterOrmEntity } from './infrastructure/persistence/dead-letter.orm-entity';
 import { OutboxOrmEntity } from './infrastructure/persistence/outbox.orm-entity';
+import { WalletTransferOrmEntity } from './infrastructure/persistence/wallet-transfer.orm-entity';
 
 export const WalletDataSource = new DataSource({
   type: 'postgres',
@@ -22,6 +23,7 @@ export const WalletDataSource = new DataSource({
   password: process.env['WALLET_DB_PASSWORD'] ?? 'wallet_pass',
   database: process.env['WALLET_DB_NAME'] ?? 'wallet_db',
   entities: [
+    WalletTransferOrmEntity,
     WalletOrmEntity,
     WalletLedgerEntryOrmEntity,
     DeadLetterOrmEntity,

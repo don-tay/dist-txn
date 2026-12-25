@@ -474,6 +474,8 @@ describe('Outbox Pattern (e2e)', () => {
       expect(receiverAfter.body.balance).toBe(transferAmount);
 
       // 7. Verify outbox entries exist and are published in both services
+      await waitForOutboxPublished(transactionDataSource, transferId);
+      await waitForOutboxPublished(walletDataSource, transferId);
       const transactionOutbox = await transactionDataSource.query(
         `SELECT event_type, published_at FROM outbox 
          WHERE aggregate_id = $1 ORDER BY created_at`,

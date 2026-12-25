@@ -24,12 +24,13 @@ import { KafkaProducerService } from '../../infrastructure/messaging/kafka.produ
  * - No explicit unlock needed, no risk of orphaned locks
  * - Built-in skip behavior for already-locked rows
  *
- * Events are published in order (per aggregate) by polling in createdAt order.
+ * Batches are selected in createdAt order; concurrent publishers can reorder.
  * Failed publishes are retried on the next polling cycle.
  */
 @Injectable()
 export class OutboxPublisherService {
   private readonly logger = new Logger(OutboxPublisherService.name);
+  private publishing = false;
 
   constructor(
     private readonly kafkaProducer: KafkaProducerService,
@@ -51,10 +52,21 @@ export class OutboxPublisherService {
    * Exposed for manual triggering in tests.
    */
   async processOutbox(): Promise<void> {
+    if (this.publishing) return;
+    this.publishing = true;
+    try {
+      await this.publishBatch();
+    } finally {
+      this.publishing = false;
+    }
+  }
+
+  private async publishBatch(): Promise<void> {
     await this.dataSource.transaction(async (manager) => {
       // Select and lock unpublished entries, skipping any already locked by other instances
       const entries = await manager
         .createQueryBuilder(OutboxOrmEntity, 'outbox')
+        .setLock('pessimistic_write')
         .setOnLocked('skip_locked')
         .where('outbox.published_at IS NULL')
         .orderBy('outbox.created_at', 'ASC')
@@ -71,7 +83,7 @@ export class OutboxPublisherService {
 
       for (const entry of entries) {
         try {
-          this.publishEntry(entry);
+          await this.publishEntry(entry);
           publishedIds.push(entry.id);
         } catch (error) {
           // Log error but continue processing other entries
@@ -100,11 +112,11 @@ export class OutboxPublisherService {
   /**
    * Publish a single outbox entry to Kafka.
    */
-  private publishEntry(entry: OutboxOrmEntity): void {
+  private async publishEntry(entry: OutboxOrmEntity): Promise<void> {
     const topic = OUTBOX_EVENT_TO_TOPIC[entry.eventType];
 
     // Use aggregateId as the Kafka message key for ordering guarantees
-    this.kafkaProducer.publish(topic, entry.aggregateId, entry.payload);
+    await this.kafkaProducer.publish(topic, entry.aggregateId, entry.payload);
 
     this.logger.debug(
       `Published ${entry.eventType} for ${entry.aggregateId} to ${topic}`,

@@ -33,6 +33,10 @@ dist-txn/
 
 Use the Node.js version in `.nvmrc` (with nvm, run `nvm install`). The build compiles `@app/common` and both services.
 
+The monetary protocol now requires version 2 messages and a coordinated upgrade.
+Read [timeout recovery and the legacy-message fence](docs/TIMEOUT_RECOVERY.md)
+before running new services against an existing database or Kafka backlog.
+
 ```bash
 npm ci
 npm run build:all

@@ -64,15 +64,22 @@ describe('Transfer', () => {
     }
   });
 
-  it('requests a refund only if a debited transfer times out', () => {
-    expect(debited.expire(details.timeoutAt)).toBeNull();
-    expect(pending.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
-      TransferEventType.FAILED,
-    ]);
-    expect(debited.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
-      TransferEventType.FAILED,
-      TransferEventType.REFUND_REQUESTED,
-    ]);
+  it('requests wallet recovery without guessing a terminal timeout outcome', () => {
+    expect(debited.requestRecovery(new Date(999))).toBeNull();
+    for (const transfer of [pending, debited]) {
+      const recovery = transfer.requestRecovery(expiredAt);
+      expect(recovery?.state.status).toBe(transfer.state.status);
+      expect(recovery?.events).toEqual([
+        { type: TransferEventType.RECOVERY_REQUESTED },
+      ]);
+    }
+    expect(
+      pending.recordRecovery({ status: 'COMPLETED', reason: null })?.state
+        .status,
+    ).toBe(TransferStatus.COMPLETED);
+    expect(
+      pending.recordRecovery({ status: 'FAILED', reason: 'Cancelled' })?.events,
+    ).toEqual([{ type: TransferEventType.FAILED, reason: 'Cancelled' }]);
   });
 
   it.each([
@@ -86,6 +93,6 @@ describe('Transfer', () => {
     expect(transfer.rejectDebit('late')).toBeNull();
     expect(transfer.recordCredit()).toBeNull();
     expect(transfer.rejectCredit('late')).toBeNull();
-    expect(transfer.expire(expiredAt)).toBeNull();
+    expect(transfer.requestRecovery(expiredAt)).toBeNull();
   });
 });

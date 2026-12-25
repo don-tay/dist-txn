@@ -25,6 +25,8 @@ export enum OutboxAggregateType {
 export enum OutboxEventType {
   // Transaction Service events
   TRANSFER_INITIATED = 'TransferInitiated',
+  TRANSFER_RECOVERY_REQUESTED = 'TransferRecoveryRequested',
+  WALLET_TRANSFER_RECOVERED = 'WalletTransferRecovered',
   TRANSFER_COMPLETED = 'TransferCompleted',
   TRANSFER_FAILED = 'TransferFailed',
 
@@ -41,6 +43,8 @@ export enum OutboxEventType {
  */
 export const OUTBOX_EVENT_TO_TOPIC: Record<OutboxEventType, string> = {
   [OutboxEventType.TRANSFER_INITIATED]: 'transfer.initiated',
+  [OutboxEventType.TRANSFER_RECOVERY_REQUESTED]: 'transfer.recovery-requested',
+  [OutboxEventType.WALLET_TRANSFER_RECOVERED]: 'wallet.transfer-recovered',
   [OutboxEventType.TRANSFER_COMPLETED]: 'transfer.completed',
   [OutboxEventType.TRANSFER_FAILED]: 'transfer.failed',
   [OutboxEventType.WALLET_DEBITED]: 'wallet.debited',

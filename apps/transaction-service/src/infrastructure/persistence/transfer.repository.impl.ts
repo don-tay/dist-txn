@@ -4,11 +4,11 @@ import {
   type TransferCompletedEvent,
   type TransferFailedEvent,
   type TransferInitiatedEvent,
-  type WalletCreditFailedEvent,
+  type TransferRecoveryRequestedEvent,
 } from '@app/common';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, LessThan, Repository } from 'typeorm';
+import { Repository } from 'typeorm';
 import { v7 as uuidv7 } from 'uuid';
 import {
   Transfer,
@@ -59,16 +59,47 @@ export class TransferRepositoryImpl implements TransferRepository {
     return entity ? Transfer.restore(entity) : null;
   }
 
-  async findStuckTransfers(now: Date, limit: number): Promise<Transfer[]> {
-    const entities = await this.ormRepository.find({
-      where: {
-        status: In([TransferStatus.PENDING, TransferStatus.DEBITED]),
-        timeoutAt: LessThan(now),
-      },
-      take: limit,
-      order: { timeoutAt: 'ASC' },
+  async requestDueRecoveries(
+    limit: number,
+    retryIntervalMs: number,
+  ): Promise<number> {
+    return this.ormRepository.manager.transaction(async (manager) => {
+      const [clock] = await manager.query<{ now: Date }[]>(
+        'SELECT clock_timestamp() AS now',
+      );
+      if (!clock) throw new Error('Database clock unavailable');
+      const { now } = clock;
+      const transfers = manager.getRepository(TransferOrmEntity);
+      const due = await transfers
+        .createQueryBuilder('transfer')
+        .setLock('pessimistic_write')
+        .setOnLocked('skip_locked')
+        .where('transfer.status IN (:...statuses)', {
+          statuses: [TransferStatus.PENDING, TransferStatus.DEBITED],
+        })
+        .andWhere(
+          'COALESCE(transfer.next_recovery_at, transfer.timeout_at) <= :now',
+          { now },
+        )
+        .orderBy(
+          'COALESCE(transfer.next_recovery_at, transfer.timeout_at)',
+          'ASC',
+        )
+        .addOrderBy('transfer.transfer_id', 'ASC')
+        .take(limit)
+        .getMany();
+      for (const entity of due) {
+        const recovery = Transfer.restore(entity).requestRecovery(now);
+        if (!recovery) continue;
+        await transfers.update(entity.transferId, {
+          nextRecoveryAt: new Date(now.getTime() + retryIntervalMs),
+        });
+        await manager
+          .getRepository(OutboxOrmEntity)
+          .insert(outboxEntries(recovery));
+      }
+      return due.length;
     });
-    return entities.map((entity) => Transfer.restore(entity));
   }
 }
 
@@ -94,6 +125,7 @@ function outboxEntries(transfer: Transfer) {
             senderWalletId,
             receiverWalletId,
             amount,
+            protocolVersion: 2,
           } satisfies TransferInitiatedEvent,
         };
       case TransferEventType.COMPLETED:
@@ -111,18 +143,17 @@ function outboxEntries(transfer: Transfer) {
             reason: event.reason,
           } satisfies TransferFailedEvent,
         };
-      case TransferEventType.REFUND_REQUESTED:
-        // The wallet consumer uses the existing credit-failed topic for compensation.
+      case TransferEventType.RECOVERY_REQUESTED:
         return {
           ...entry,
-          eventType: OutboxEventType.WALLET_CREDIT_FAILED,
+          eventType: OutboxEventType.TRANSFER_RECOVERY_REQUESTED,
           payload: {
             ...common,
-            walletId: receiverWalletId,
+            protocolVersion: 2,
+            receiverWalletId,
             senderWalletId,
             amount,
-            reason: 'Saga timeout: triggering compensation',
-          } satisfies WalletCreditFailedEvent,
+          } satisfies TransferRecoveryRequestedEvent,
         };
     }
   });

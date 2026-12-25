@@ -68,7 +68,11 @@ describe('Credit before debit (e2e)', () => {
       messages: transferIds.map((transferId) => ({
         key: transferId,
         partition: 0,
-        value: JSON.stringify({ transferId, reason: 'Credit rejected' }),
+        value: JSON.stringify({
+          transferId,
+          protocolVersion: 2,
+          reason: 'Credit rejected',
+        }),
       })),
     });
   }

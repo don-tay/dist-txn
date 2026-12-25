@@ -24,14 +24,14 @@ export enum TransferEventType {
   INITIATED = 'TransferInitiated',
   COMPLETED = 'TransferCompleted',
   FAILED = 'TransferFailed',
-  REFUND_REQUESTED = 'RefundRequested',
+  RECOVERY_REQUESTED = 'TransferRecoveryRequested',
 }
 
 type TransferEvent =
   | { type: TransferEventType.INITIATED }
   | { type: TransferEventType.COMPLETED }
   | { type: TransferEventType.FAILED; reason: string }
-  | { type: TransferEventType.REFUND_REQUESTED };
+  | { type: TransferEventType.RECOVERY_REQUESTED };
 
 export class Transfer {
   private constructor(
@@ -80,33 +80,33 @@ export class Transfer {
 
   rejectDebit(reason: string): Transfer | null {
     if (this.state.status !== TransferStatus.PENDING) return null;
-    return this.fail({ reason, now: new Date(), requestRefund: false });
+    return this.fail(reason, new Date());
   }
 
   rejectCredit(reason: string): Transfer | null {
     if (!this.canSettleCredit()) return null;
     // The wallet service already handles the refund on a credit rejection.
-    return this.fail({ reason, now: new Date(), requestRefund: false });
+    return this.fail(reason, new Date());
   }
 
-  expire(now: Date): Transfer | null {
-    if (now <= this.state.timeoutAt) return null;
-    switch (this.state.status) {
-      case TransferStatus.PENDING:
-        return this.fail({
-          reason: 'Saga timeout: debit not processed within timeout period',
-          now,
-          requestRefund: false,
-        });
-      case TransferStatus.DEBITED:
-        return this.fail({
-          reason: 'Saga timeout: credit not processed within timeout period',
-          now,
-          requestRefund: true,
-        });
-      default:
-        return null;
-    }
+  requestRecovery(now: Date): Transfer | null {
+    if (now < this.state.timeoutAt || !this.canSettleCredit()) return null;
+    return this.transition(
+      this.state.status,
+      [{ type: TransferEventType.RECOVERY_REQUESTED }],
+      this.state.failureReason,
+      now,
+    );
+  }
+
+  recordRecovery(outcome: {
+    status: 'COMPLETED' | 'FAILED';
+    reason: string | null;
+  }): Transfer | null {
+    if (!this.canSettleCredit()) return null;
+    return outcome.status === 'COMPLETED'
+      ? this.recordCredit()
+      : this.fail(outcome.reason ?? 'Wallet recovery: cancelled', new Date());
   }
 
   private canSettleCredit(): boolean {
@@ -118,17 +118,10 @@ export class Transfer {
     );
   }
 
-  private fail(args: {
-    reason: string;
-    now: Date;
-    requestRefund: boolean;
-  }): Transfer {
-    const { reason, now, requestRefund } = args;
+  private fail(reason: string, now: Date): Transfer {
     const events: TransferEvent[] = [
       { type: TransferEventType.FAILED, reason },
     ];
-    if (requestRefund)
-      events.push({ type: TransferEventType.REFUND_REQUESTED });
     return this.transition(TransferStatus.FAILED, events, reason, now);
   }
 

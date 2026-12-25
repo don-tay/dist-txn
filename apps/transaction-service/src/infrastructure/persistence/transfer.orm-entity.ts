@@ -43,6 +43,10 @@ export class TransferOrmEntity {
   @Expose()
   timeoutAt!: Date;
 
+  // Nullable for additive upgrades; the scheduler falls back to timeout_at.
+  @Column({ name: 'next_recovery_at', type: 'timestamptz', nullable: true })
+  nextRecoveryAt!: Date | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   @Expose()
   createdAt!: Date;
