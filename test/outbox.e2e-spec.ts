@@ -1,5 +1,6 @@
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, Logger } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
+import { httpValidationPipes } from '@app/common';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { type MicroserviceOptions, Transport } from '@nestjs/microservices';
@@ -105,13 +106,7 @@ describe('Outbox Pattern (e2e)', () => {
     }).compile();
 
     transactionApp = transactionModule.createNestApplication();
-    transactionApp.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
+    transactionApp.useGlobalPipes(...httpValidationPipes());
 
     transactionApp.connectMicroservice<MicroserviceOptions>({
       transport: Transport.KAFKA,
@@ -145,13 +140,7 @@ describe('Outbox Pattern (e2e)', () => {
     }).compile();
 
     walletApp = walletModule.createNestApplication();
-    walletApp.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
+    walletApp.useGlobalPipes(...httpValidationPipes());
 
     walletApp.connectMicroservice<MicroserviceOptions>({
       transport: Transport.KAFKA,

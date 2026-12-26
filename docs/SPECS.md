@@ -81,17 +81,14 @@ Infrastructure (implements Domain interfaces)
 
 #### Input Validation
 
-Use NestJS `ValidationPipe` with `class-validator` decorators for all controller input validation:
+Both services check request body depth before NestJS `ValidationPipe` visits
+properties recursively. A root object or array counts as level 1. Each nested
+object or array adds one level; scalars and null add none. Bodies deeper than
+32 levels return HTTP 400, including when the deep value is in an unknown field.
 
 ```typescript
 // main.ts - Enable globally
-app.useGlobalPipes(
-  new ValidationPipe({
-    whitelist: true,           // Strip non-decorated properties
-    forbidNonWhitelisted: true, // Error on extra properties
-    transform: true,            // Auto-transform to DTO instances
-  }),
-);
+app.useGlobalPipes(...httpValidationPipes());
 
 // DTO with validation decorators
 export class CreateWalletDto {

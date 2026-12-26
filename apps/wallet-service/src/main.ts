@@ -1,6 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
-import { Logger, ValidationPipe } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
+import { httpValidationPipes } from '@app/common';
 import { type MicroserviceOptions, Transport } from '@nestjs/microservices';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
@@ -10,17 +11,7 @@ const logger = new Logger('WalletService');
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
-  // Request validation (input): Validates incoming JSON against DTO decorators
-  // - whitelist: strips properties without decorators
-  // - forbidNonWhitelisted: rejects requests with extra properties
-  // - transform: auto-converts JSON to DTO class instances
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-    }),
-  );
+  app.useGlobalPipes(...httpValidationPipes());
 
   const configService = app.get(ConfigService);
   const kafkaBroker = configService.get<string>(
