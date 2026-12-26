@@ -91,14 +91,16 @@ export class DlqController {
     try {
       // Handle replay based on the original topic
       await this.handleReplay(entry);
-      await this.dlqService.markProcessed(id);
-      return { success: true, message: 'Replay successful' };
     } catch (error) {
-      await this.dlqService.markFailed(id);
+      await this.dlqService.markFailed(entry);
       const errorMessage = (error as Error).message;
       this.logger.error(`Replay failed for DLQ entry ${id}: ${errorMessage}`);
       return { success: false, message: `Replay failed: ${errorMessage}` };
     }
+    if (!(await this.dlqService.markProcessed(entry))) {
+      return { success: false, message: 'DLQ entry changed during replay' };
+    }
+    return { success: true, message: 'Replay successful' };
   }
 
   /**

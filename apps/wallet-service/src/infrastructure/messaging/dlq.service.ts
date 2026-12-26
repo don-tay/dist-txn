@@ -1,5 +1,4 @@
 import { Injectable, Inject, Logger } from '@nestjs/common';
-import { v7 as uuidv7 } from 'uuid';
 import { plainToInstance } from 'class-transformer';
 import {
   DeadLetter,
@@ -30,18 +29,20 @@ export class DlqService {
    * @param payload - The message payload
    * @param error - The final error after all retries
    * @param attemptCount - Number of retry attempts made
+   * @param id - A new ID, or an existing one to record a repeated failure
    */
   async routeToDlq(
     topic: string,
     payload: Record<string, unknown>,
     error: Error,
     attemptCount: number,
+    id: string,
   ): Promise<DeadLetter> {
     const now = new Date();
     const deadLetter = plainToInstance(
       DeadLetter,
       {
-        id: uuidv7(),
+        id,
         originalTopic: topic,
         originalPayload: payload,
         errorMessage: error.message,
@@ -80,9 +81,9 @@ export class DlqService {
   /**
    * Mark a DLQ entry as processed.
    */
-  async markProcessed(id: string): Promise<DeadLetter | null> {
+  async markProcessed(entry: DeadLetter): Promise<boolean> {
     return this.deadLetterRepository.updateStatus(
-      id,
+      entry,
       DeadLetterStatus.PROCESSED,
       new Date(),
     );
@@ -91,7 +92,10 @@ export class DlqService {
   /**
    * Mark a DLQ entry as failed (after replay attempt).
    */
-  async markFailed(id: string): Promise<DeadLetter | null> {
-    return this.deadLetterRepository.updateStatus(id, DeadLetterStatus.FAILED);
+  async markFailed(entry: DeadLetter): Promise<boolean> {
+    return this.deadLetterRepository.updateStatus(
+      entry,
+      DeadLetterStatus.FAILED,
+    );
   }
 }

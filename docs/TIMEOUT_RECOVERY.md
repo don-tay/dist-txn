@@ -48,6 +48,18 @@ broker faults are not: handlers throw for redelivery instead of publishing a
 business failure. Conflicting decisions, malformed IDs and unsafe amounts are
 saved to the existing DLQ without moving money.
 
+A recovery that keeps failing in the same way updates one DLQ entry instead of
+adding one per retry. `attempt_count` is the number of failed recoveries,
+`created_at` is the first, and the payload timestamp is from the last one
+recorded. Each failure sets the entry back to `PENDING`. Replay updates status
+only if the attempt count still matches the entry it read. This keeps a newer
+failure visible even if requests arrive out of timestamp order.
+
+For a valid transfer ID, recovery groups failures by reason, transfer ID, both
+wallet IDs, amount and protocol version. For a missing or invalid transfer ID,
+it uses the reason and the full payload except the top-level `timestamp`.
+Object key order is ignored; array order matters. Other topics always add a new entry.
+
 The transaction service settles a recovered transfer only on `COMPLETED` or
 `FAILED`. It logs and skips results with any other status, a malformed transfer ID
 or an empty payload; the transfer stays unresolved, so scheduled recovery asks
