@@ -1,6 +1,7 @@
-import { IsUUID } from 'class-validator';
+import { parseTransferId, type TransferId } from '@app/common';
+import { ParseWith } from './parse-with.decorator';
 
 export class GetTransferParams {
-  @IsUUID()
-  transferId!: string;
+  @ParseWith(parseTransferId)
+  transferId!: TransferId;
 }

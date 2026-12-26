@@ -49,6 +49,7 @@ const ENTRY_POINTS = [
   'handleRefund',
   'replay',
 ] as const;
+const DECISION_LOCK = 'SELECT%"wallet_transfers"%FOR UPDATE%';
 const SAME_WALLET = { receiverWalletId: 'same as sender' };
 
 describe('Wallet-owned timeout recovery (e2e)', () => {
@@ -217,33 +218,35 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     ).toBe(0);
   });
 
-  it('cancellation committing first fences a concurrently waiting initiation', async () => {
+  /** Holds an uncommitted cancellation until the competitor waits on its lock. */
+  async function cancelBefore(
+    compete: () => Promise<void>,
+    competitorLock: string,
+  ) {
     const blocker = walletDb.createQueryRunner();
     await blocker.connect();
     await blocker.query('SELECT pg_advisory_lock(38001)');
     await walletDb.query(`CREATE FUNCTION pause_test_cancellation() RETURNS trigger
       LANGUAGE plpgsql AS $$ BEGIN
-        IF NEW.status = 'FAILED' THEN PERFORM pg_advisory_xact_lock(38001); END IF;
+        IF NEW.status IN ('FAILED', 'REFUND_PENDING') THEN
+          PERFORM pg_advisory_xact_lock(38001);
+        END IF;
         RETURN NEW;
       END $$`);
     await walletDb.query(`CREATE TRIGGER pause_test_cancellation BEFORE UPDATE ON wallet_transfers
       FOR EACH ROW EXECUTE FUNCTION pause_test_cancellation()`);
     const cancellation = wallets.cancel(context);
-    let initiation: Promise<void> | undefined;
+    let competitor: Promise<void> | undefined;
     try {
       await waitForLock('UPDATE "wallet_transfers"%');
-      initiation = wallets.initiate(context);
-      await waitForLock('INSERT INTO "wallet_transfers"%');
+      competitor = compete();
+      await waitForLock(competitorLock);
       await blocker.query('SELECT pg_advisory_unlock(38001)');
-      await Promise.all([cancellation, initiation]);
-      expect(await balances()).toEqual([1000, 0]);
-      expect(
-        await walletDb.getRepository(WalletLedgerEntryOrmEntity).count(),
-      ).toBe(0);
+      await Promise.all([cancellation, competitor]);
     } finally {
       await blocker.query('SELECT pg_advisory_unlock(38001)');
       await Promise.allSettled(
-        initiation ? [cancellation, initiation] : [cancellation],
+        competitor ? [cancellation, competitor] : [cancellation],
       );
       await blocker.release();
       await walletDb.query(
@@ -251,6 +254,25 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
       );
       await walletDb.query('DROP FUNCTION pause_test_cancellation()');
     }
+  }
+
+  it('cancellation committing first fences a concurrently waiting initiation', async () => {
+    await cancelBefore(
+      () => wallets.initiate(context),
+      'INSERT INTO "wallet_transfers"%',
+    );
+    expect(await balances()).toEqual([1000, 0]);
+    expect(
+      await walletDb.getRepository(WalletLedgerEntryOrmEntity).count(),
+    ).toBe(0);
+  }, 15000);
+
+  it('cancellation committing first fences a concurrently waiting credit', async () => {
+    await wallets.initiate(context);
+    await cancelBefore(() => wallets.credit(context), DECISION_LOCK);
+    expect(await balances()).toEqual([500, 0]);
+    await wallets.recover(context);
+    expect(await balances()).toEqual([1000, 0]);
   }, 15000);
 
   it('initiation committing first is observed and refunded by concurrent recovery', async () => {
@@ -410,49 +432,31 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     ).toBe(1);
   });
 
-  it.each(['credit', 'cancel'] as const)(
-    'holds the transfer decision lock while %s wins a concurrent race',
-    async (winner) => {
-      await wallets.initiate(context);
-      const blocker = walletDb.createQueryRunner();
-      await blocker.connect();
-      await blocker.startTransaction();
-      // Block the winner's balance update after it has acquired the decision
-      // lock. The competing operation must wait on that decision, not just a
-      // wallet balance lock. Each call uses an independent DB transaction.
-      await blocker.manager.getRepository(WalletOrmEntity).findOneOrFail({
-        where: {
-          walletId:
-            winner === 'credit'
-              ? context.receiverWalletId
-              : context.senderWalletId,
-        },
-        lock: { mode: 'pessimistic_write' },
-      });
-      const first =
-        winner === 'credit'
-          ? wallets.credit(context)
-          : wallets.recover(context);
-      let second: Promise<void> | undefined;
-      try {
-        await waitForLock('UPDATE "wallets"%');
-        second =
-          winner === 'credit'
-            ? wallets.recover(context)
-            : wallets.credit(context);
-        await blocker.commitTransaction();
-        await Promise.all([first, second]);
-        expect(await balances()).toEqual(
-          winner === 'credit' ? [500, 500] : [1000, 0],
-        );
-      } finally {
-        if (blocker.isTransactionActive) await blocker.rollbackTransaction();
-        await blocker.release();
-        await Promise.allSettled(second ? [first, second] : [first]);
-      }
-    },
-    15000,
-  );
+  it('credit committing first fences a concurrently waiting recovery', async () => {
+    await wallets.initiate(context);
+    const blocker = walletDb.createQueryRunner();
+    await blocker.connect();
+    await blocker.startTransaction();
+    // Block the credit's balance update after it has taken the decision lock.
+    await blocker.manager.getRepository(WalletOrmEntity).findOneOrFail({
+      where: { walletId: context.receiverWalletId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    const credit = wallets.credit(context);
+    let recovery: Promise<void> | undefined;
+    try {
+      await waitForLock('UPDATE "wallets"%');
+      recovery = wallets.recover(context);
+      await waitForLock(DECISION_LOCK);
+      await blocker.commitTransaction();
+      await Promise.all([credit, recovery]);
+      expect(await balances()).toEqual([500, 500]);
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction();
+      await blocker.release();
+      await Promise.allSettled(recovery ? [credit, recovery] : [credit]);
+    }
+  }, 15000);
 
   it('rolls back contradictory bootstrap on every retry and persists quarantine separately', async () => {
     await ledger(LedgerEntryType.DEBIT);

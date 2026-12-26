@@ -7,7 +7,6 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { parseMoney, parseTransferId, parseWalletId } from '@app/common';
 import { TransferService } from '../../application/services/transfer.service';
 import { CreateTransferDto } from '../../application/dtos/create-transfer.dto';
 import type {
@@ -26,9 +25,9 @@ export class TransferController {
     @Body() dto: CreateTransferDto,
   ): Promise<CreateTransferResponseDto> {
     return this.transferService.createTransfer(
-      parseWalletId(dto.senderWalletId),
-      parseWalletId(dto.receiverWalletId),
-      parseMoney(dto.amount),
+      dto.senderWalletId,
+      dto.receiverWalletId,
+      dto.amount,
     );
   }
 
@@ -36,6 +35,6 @@ export class TransferController {
   async getTransfer(
     @Param() params: GetTransferParams,
   ): Promise<TransferResponseDto> {
-    return this.transferService.getTransfer(parseTransferId(params.transferId));
+    return this.transferService.getTransfer(params.transferId);
   }
 }

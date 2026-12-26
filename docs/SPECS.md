@@ -100,6 +100,17 @@ export class CreateWalletDto {
 }
 ```
 
+For fields with a value object, use `@ParseWith` in the transaction service
+instead of separate rules. It parses the value and rejects anything the parser
+would not return, so the DTO holds value objects once `ValidationPipe` succeeds:
+
+```typescript
+export class GetTransferParams {
+  @ParseWith(parseTransferId)
+  transferId!: TransferId;
+}
+```
+
 #### Object Transformation
 
 Use `class-transformer` with `@Expose()` decorators for all entity/DTO transformations:
