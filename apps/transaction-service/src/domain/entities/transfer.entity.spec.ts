@@ -1,10 +1,11 @@
-import { InvalidValueError } from '@app/common';
+import { parseMoney, parseWalletId } from '@app/common';
+import { validate as isUuid } from 'uuid';
 import { Transfer, TransferEventType, TransferStatus } from './transfer.entity';
 
 const details = {
-  senderWalletId: '01a2ae10-0082-7028-b9d1-2adf68948e9c',
-  receiverWalletId: '01a2ae10-0082-7028-b9d1-2adf68948e9d',
-  amount: 500,
+  senderWalletId: parseWalletId('01a2ae10-0082-7028-b9d1-2adf68948e9c'),
+  receiverWalletId: parseWalletId('01a2ae10-0082-7028-b9d1-2adf68948e9d'),
+  amount: parseMoney(500),
   createdAt: new Date(0),
   timeoutAt: new Date(1000),
 };
@@ -19,28 +20,16 @@ describe('Transfer', () => {
     expect(() =>
       Transfer.initiate({
         ...details,
-        receiverWalletId: details.senderWalletId.toUpperCase(),
+        receiverWalletId: details.senderWalletId,
       }),
     ).toThrow('different');
   });
 
-  it('parses its input and creates its own ID', () => {
-    const { state } = Transfer.initiate({
-      ...details,
-      senderWalletId: details.senderWalletId.toUpperCase(),
-    });
+  it('creates its own ID', () => {
+    const { state } = Transfer.initiate(details);
     expect(state).toMatchObject(details);
-    expect(state.transferId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(isUuid(state.transferId)).toBe(true);
     expect(state.transferId).not.toBe(pending.state.transferId);
-    for (const invalid of [
-      { senderWalletId: 'wallet' },
-      { receiverWalletId: '' },
-      { amount: 0 },
-      { amount: 2 ** 53 },
-    ])
-      expect(() => Transfer.initiate({ ...details, ...invalid })).toThrow(
-        InvalidValueError,
-      );
   });
 
   it.each(['REFUND_PENDING', 'PENDING', 'completed', undefined, null, 1])(

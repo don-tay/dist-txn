@@ -668,7 +668,7 @@ Using incremental development with TDD (test-driven development):
 1. Write e2e test: create transfer, prevent completion, verify timeout recovery
 2. Add `timeout_at` column to Transfer entity
 3. Implement scheduled job to detect stuck sagas
-4. Implement timeout handling (fail PENDING, compensate DEBITED)
+4. Implement timeout handling by requesting wallet reconciliation for overdue PENDING and DEBITED transfers
 5. Assert e2e tests pass
 
 ### Phase 7: Outbox Pattern ✅

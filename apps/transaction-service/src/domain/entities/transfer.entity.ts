@@ -1,7 +1,5 @@
 import {
-  parseMoney,
   parseTransferId,
-  parseWalletId,
   type Money,
   type TransferId,
   type WalletId,
@@ -13,14 +11,6 @@ export enum TransferStatus {
   DEBITED = 'DEBITED',
   COMPLETED = 'COMPLETED',
   FAILED = 'FAILED',
-}
-
-interface NewTransfer {
-  readonly senderWalletId: string;
-  readonly receiverWalletId: string;
-  readonly amount: number;
-  readonly timeoutAt: Date;
-  readonly createdAt: Date;
 }
 
 interface TransferState {
@@ -55,9 +45,16 @@ export class Transfer {
     readonly events: readonly TransferEvent[],
   ) {}
 
-  static initiate(details: NewTransfer): Transfer {
-    const senderWalletId = parseWalletId(details.senderWalletId);
-    const receiverWalletId = parseWalletId(details.receiverWalletId);
+  static initiate({
+    senderWalletId,
+    receiverWalletId,
+    amount,
+    timeoutAt,
+    createdAt,
+  }: Pick<
+    TransferState,
+    'senderWalletId' | 'receiverWalletId' | 'amount' | 'timeoutAt' | 'createdAt'
+  >): Transfer {
     if (senderWalletId === receiverWalletId) {
       throw new Error('Sender and receiver wallets must be different');
     }
@@ -66,12 +63,12 @@ export class Transfer {
         transferId: parseTransferId(uuidv7()),
         senderWalletId,
         receiverWalletId,
-        amount: parseMoney(details.amount),
-        timeoutAt: details.timeoutAt,
-        createdAt: details.createdAt,
+        amount,
+        timeoutAt,
+        createdAt,
         status: TransferStatus.PENDING,
         failureReason: null,
-        updatedAt: details.createdAt,
+        updatedAt: createdAt,
       },
       null,
       [{ type: TransferEventType.INITIATED }],

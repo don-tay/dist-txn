@@ -1,7 +1,9 @@
 import {
   KAFKA_TOPICS,
   OutboxEventType,
+  parseMoney,
   parseTransferId,
+  parseWalletId,
   type TransferId,
 } from '@app/common';
 import { jest } from '@jest/globals';
@@ -59,9 +61,9 @@ describe('Credit before debit (e2e)', () => {
 
   async function createTransfer(): Promise<TransferId> {
     const { transferId } = await service.createTransfer(
-      uuidv7(),
-      uuidv7(),
-      500,
+      parseWalletId(uuidv7()),
+      parseWalletId(uuidv7()),
+      parseMoney(500),
     );
     return parseTransferId(transferId);
   }

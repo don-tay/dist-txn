@@ -214,6 +214,24 @@ describe('Transfer Saga (e2e)', () => {
       ).toHaveLength(0);
     });
 
+    it('fetches a transfer by uppercase ID and rejects a malformed one', async () => {
+      const server = transactionApp.getHttpServer();
+      const { body } = await request(server)
+        .post('/transfers')
+        .send({
+          senderWalletId: wallet,
+          receiverWalletId: uuidv7(),
+          amount: 1,
+        })
+        .expect(202);
+      const transferId = body.transferId as string;
+      const found = await request(server)
+        .get(`/transfers/${transferId.toUpperCase()}`)
+        .expect(200);
+      expect(found.body.transferId).toBe(transferId);
+      await request(server).get('/transfers/not-a-uuid').expect(400);
+    });
+
     it('accepts and stores the largest safe amount', async () => {
       const { body } = await request(transactionApp.getHttpServer())
         .post('/transfers')

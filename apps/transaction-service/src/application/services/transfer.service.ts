@@ -1,6 +1,6 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { parseTransferId, type TransferId } from '@app/common';
+import type { Money, TransferId, WalletId } from '@app/common';
 import { plainToInstance } from 'class-transformer';
 import { Transfer } from '../../domain/entities/transfer.entity';
 import {
@@ -29,9 +29,9 @@ export class TransferService {
   }
 
   async createTransfer(
-    senderWalletId: string,
-    receiverWalletId: string,
-    amount: number,
+    senderWalletId: WalletId,
+    receiverWalletId: WalletId,
+    amount: Money,
   ): Promise<CreateTransferResponseDto> {
     const createdAt = new Date();
     const transfer = Transfer.initiate({
@@ -47,10 +47,8 @@ export class TransferService {
     });
   }
 
-  async getTransfer(transferId: string): Promise<TransferResponseDto> {
-    const transfer = await this.transferRepository.findById(
-      parseTransferId(transferId),
-    );
+  async getTransfer(transferId: TransferId): Promise<TransferResponseDto> {
+    const transfer = await this.transferRepository.findById(transferId);
     if (!transfer) throw new NotFoundException('Transfer not found');
     return plainToInstance(TransferResponseDto, transfer.state, {
       excludeExtraneousValues: true,
