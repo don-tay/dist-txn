@@ -1,3 +1,4 @@
+import { OutboxRetentionService } from '@app/common';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -59,6 +60,7 @@ import { KafkaEventHandler } from './infrastructure/messaging/kafka.event-handle
     TransferService,
     SagaTimeoutService,
     OutboxPublisherService,
+    OutboxRetentionService,
     {
       provide: TRANSFER_REPOSITORY,
       useClass: TransferRepositoryImpl,

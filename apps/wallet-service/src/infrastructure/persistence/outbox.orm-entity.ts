@@ -3,6 +3,7 @@ import { Expose } from 'class-transformer';
 import { OutboxAggregateType, OutboxEventType } from '@app/common';
 
 @Entity('outbox')
+@Index('outbox_published_at_id_idx', ['publishedAt', 'id'])
 export class OutboxOrmEntity {
   @PrimaryColumn({ name: 'id', type: 'uuid' })
   @Expose()

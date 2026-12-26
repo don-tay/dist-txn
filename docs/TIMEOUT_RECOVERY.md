@@ -29,8 +29,15 @@ but cannot repeat balance changes or terminal transaction outbox events.
 
 The transaction scheduler claims up to 100 due nonterminal rows with `FOR UPDATE
 SKIP LOCKED`. It orders by `COALESCE(next_recovery_at, timeout_at)` and transfer ID,
-then sets the next attempt to the database claim time plus ten seconds. That
-update and the request outbox insert share a transaction. Concurrent schedulers
+then increments `recovery_attempts` and schedules the next request from the
+database claim time. The first request is due at the original timeout. Delays
+after successive requests are 10, 20, 40, 80, 160 and then 300 seconds until
+settlement. A claim counts when the request is durably queued, even if Kafka
+is offline. The counter and deadline survive restarts. A corrected transfer
+can wait five minutes plus scheduler and queue delay for another request.
+The scheduler still checks every ten seconds.
+
+The counter, deadline and request outbox insert share a transaction. Concurrent schedulers
 cannot claim the same row within the interval, and unresolved rows move behind
 other due work.
 
@@ -40,6 +47,25 @@ does not let interval invocations occupy the entire database pool.
 Crash after broker acceptance but before database commit can duplicate delivery;
 transfer decisions and deterministic refund ledger IDs make that safe. Publishers
 can reorder events across batches; the protocol does not require global ordering.
+
+## Published outbox retention
+
+Cleanup is disabled unless `OUTBOX_RETENTION_DAYS` is set for that service.
+Use a whole number from 1 to 36500 (for example, `7`). Empty or invalid values
+prevent startup. Each day is 24 hours. Remove the setting and restart to disable
+future deletion. Archive any required history before enabling cleanup: the first
+run can delete existing rows and deletion is permanent.
+
+Each instance runs one batch per minute, skipping overlapping runs. It deletes
+up to 1,000 unlocked rows strictly older than the configured age measured from
+`published_at` using the database clock, oldest first. Unpublished rows stay
+indefinitely. Publication means the broker acknowledged the message; it does
+not confirm downstream processing. Cleanup leaves ledgers, decisions and
+dead letters untouched.
+
+The interval sets a minimum age. Sustained traffic above about 16.7 published
+rows per second per instance can outpace deletion. Locked rows and failed jobs
+also delay cleanup. Monitor the age and count of expired rows in each database.
 
 ## Failures and replay
 
@@ -92,8 +118,12 @@ Before enabling the new writers:
    The psql script defaults to `transaction_db`, `wallet_db` and `wallet_user`;
    override its `transaction_database`, `wallet_database` and `wallet_role`
    variables for configured names. It assigns the new table to the wallet
-   application role and indexes the ledger by `transaction_id`, which blocks
-   ledger writes while it builds. Use a maintenance administrator able to alter
+   application role, adds `transfers.recovery_attempts` with default zero, and
+   indexes the ledger by `transaction_id` and both outboxes by `(published_at, id)`.
+   Reapply the script before upgrading from an earlier recovery release, even
+   with cleanup disabled. Existing deadlines stay in place; the next claim
+   starts the backoff sequence. Index builds block writes to their tables.
+   Use a maintenance administrator able to alter
    both databases and assign that owner, then verify table access using the actual service role.
    This repository does not apply it automatically. Local schema sync and the
    destructive e2e setup use the registered entities instead.

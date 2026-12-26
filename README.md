@@ -133,7 +133,15 @@ WALLET_DB_NAME=wallet_db
 
 # Kafka
 KAFKA_BROKERS=localhost:9092
+
+# Optional: delete published outbox rows after seven days. Unset disables cleanup.
+# OUTBOX_RETENTION_DAYS=7
 ```
+
+Before upgrading existing databases, apply the updated
+[maintenance SQL](docker/timeout-recovery-schema.sql) for the recovery counter
+and both outbox indexes, even if cleanup stays disabled. See
+[recovery and retention](docs/TIMEOUT_RECOVERY.md) for rollout and capacity.
 
 ## Documentation
 

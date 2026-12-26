@@ -52,6 +52,9 @@ export class TransferOrmEntity {
   @Column({ name: 'next_recovery_at', type: 'timestamptz', nullable: true })
   nextRecoveryAt!: Date | null;
 
+  @Column({ name: 'recovery_attempts', type: 'integer', default: 0 })
+  recoveryAttempts!: number;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   @Expose()
   createdAt!: Date;

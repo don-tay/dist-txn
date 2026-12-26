@@ -1,3 +1,4 @@
+import { OutboxRetentionService } from '@app/common';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -76,6 +77,7 @@ import { WalletTransferService } from './application/services/wallet-transfer.se
     WalletTransferService,
     WalletService,
     OutboxPublisherService,
+    OutboxRetentionService,
     {
       provide: WALLET_REPOSITORY,
       useClass: WalletRepositoryImpl,

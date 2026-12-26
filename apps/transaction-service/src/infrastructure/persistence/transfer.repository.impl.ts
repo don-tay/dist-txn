@@ -20,6 +20,9 @@ import type { TransferRepository } from '../../domain/repositories/transfer.repo
 import { OutboxOrmEntity } from './outbox.orm-entity';
 import { TransferOrmEntity } from './transfer.orm-entity';
 
+const MAX_RETRY_MS = 300_000;
+const MAX_ATTEMPTS = 2_147_483_647; // PostgreSQL integer
+
 @Injectable()
 export class TransferRepositoryImpl implements TransferRepository {
   constructor(
@@ -92,8 +95,15 @@ export class TransferRepositoryImpl implements TransferRepository {
       for (const entity of due) {
         const recovery = Transfer.restore(entity).requestRecovery(now);
         if (!recovery) continue;
+        // The sixth request reaches the five-minute cap. Bound the exponent
+        // independently of how long the transfer has remained unresolved.
+        const delay = Math.min(
+          MAX_RETRY_MS,
+          retryIntervalMs * 2 ** Math.min(entity.recoveryAttempts, 5),
+        );
         await transfers.update(entity.transferId, {
-          nextRecoveryAt: new Date(now.getTime() + retryIntervalMs),
+          recoveryAttempts: Math.min(entity.recoveryAttempts + 1, MAX_ATTEMPTS),
+          nextRecoveryAt: new Date(now.getTime() + delay),
         });
         await manager
           .getRepository(OutboxOrmEntity)
