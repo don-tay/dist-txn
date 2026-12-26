@@ -17,11 +17,33 @@ export class DeadLetterRepositoryImpl implements DeadLetterRepository {
   ) {}
 
   async save(deadLetter: DeadLetter): Promise<DeadLetter> {
-    const ormEntity = plainToInstance(DeadLetterOrmEntity, deadLetter, {
-      excludeExtraneousValues: true,
-    });
-    const saved = await this.ormRepository.save(ormEntity);
-    return plainToInstance(DeadLetter, saved, {
+    // One statement, so concurrent repeats cannot lose an attempt.
+    const [saved] = await this.ormRepository.query<
+      Pick<DeadLetter, 'attemptCount' | 'createdAt'>[]
+    >(
+      `INSERT INTO dead_letter_queue AS dlq
+         (id, original_topic, original_payload, error_message, error_stack,
+          attempt_count, status, processed_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (id) DO UPDATE SET
+         original_payload = EXCLUDED.original_payload,
+         attempt_count = dlq.attempt_count + EXCLUDED.attempt_count,
+         status = EXCLUDED.status,
+         processed_at = EXCLUDED.processed_at
+       RETURNING attempt_count AS "attemptCount", created_at AS "createdAt"`,
+      [
+        deadLetter.id,
+        deadLetter.originalTopic,
+        JSON.stringify(deadLetter.originalPayload),
+        deadLetter.errorMessage,
+        deadLetter.errorStack,
+        deadLetter.attemptCount,
+        deadLetter.status,
+        deadLetter.processedAt,
+        deadLetter.createdAt,
+      ],
+    );
+    return plainToInstance(DeadLetter, Object.assign({}, deadLetter, saved), {
       excludeExtraneousValues: true,
     });
   }

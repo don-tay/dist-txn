@@ -8,7 +8,8 @@ import type {
  */
 export interface DeadLetterRepository {
   /**
-   * Save a new dead letter entry.
+   * Save a dead letter entry. If its ID exists, add the attempts, keep the
+   * original creation time and reopen the entry with the new payload.
    */
   save(deadLetter: DeadLetter): Promise<DeadLetter>;
 

@@ -12,6 +12,7 @@ import {
   Retryable,
   type RetryOptions,
 } from 'typescript-retry-decorator';
+import { v5 as uuidv5, v7 as uuidv7 } from 'uuid';
 import {
   parseWalletTransferContext,
   WalletTransferConflict,
@@ -27,6 +28,26 @@ const REFUND_RETRY = {
   useOriginalError: true,
   useConsoleLogger: false,
 } satisfies RetryOptions;
+
+const RECOVERY_FAILURE_NAMESPACE = 'b0d2ff0a-6c1e-4a57-9d43-3f0c8a7e5b12';
+
+/** The same for every retry of one failure, so retries share a DLQ entry. */
+function recoveryFailureId(
+  payload: Record<string, unknown>,
+  error: Error,
+): string {
+  return uuidv5(
+    JSON.stringify({
+      reason: error.message,
+      transferId: payload['transferId'],
+      senderWalletId: payload['senderWalletId'],
+      receiverWalletId: payload['receiverWalletId'],
+      amount: payload['amount'],
+      protocolVersion: payload['protocolVersion'],
+    }),
+    RECOVERY_FAILURE_NAMESPACE,
+  );
+}
 
 @Injectable()
 export class WalletTransferService {
@@ -106,14 +127,17 @@ export class WalletTransferService {
   private async quarantine(
     topic: string,
     event: MonetaryEvent,
-    error: unknown,
+    cause: unknown,
     attempts: number,
   ) {
-    await this.dlq.routeToDlq(
-      topic,
-      { ...event },
-      error instanceof Error ? error : new Error(String(error)),
-      attempts,
-    );
+    const payload: Record<string, unknown> = { ...event };
+    const error = cause instanceof Error ? cause : new Error(String(cause));
+    // Only recovery repeats on a schedule. Other entries stay separate: they are
+    // audit evidence, and a refund entry can be replayed on its own.
+    const id =
+      topic === KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED
+        ? recoveryFailureId(payload, error)
+        : uuidv7();
+    await this.dlq.routeToDlq(topic, payload, error, attempts, id);
   }
 }
