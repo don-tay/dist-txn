@@ -87,6 +87,28 @@ describe('Dead Letter Queue (e2e)', () => {
     );
   });
 
+  // Model a refund that failed after the sender debit committed. A DLQ payload
+  // alone is deliberately insufficient authority to increase a balance.
+  async function seedRefund(
+    transferId: string,
+    senderWalletId: string,
+    receiverWalletId: string,
+    amount: number,
+  ) {
+    await walletDataSource.query(
+      `INSERT INTO wallet_transfers
+       (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status)
+       VALUES ($1, $2, $3, $4, 'REFUND_PENDING')`,
+      [transferId, senderWalletId, receiverWalletId, amount],
+    );
+    await walletDataSource.query(
+      `INSERT INTO wallet_ledger_entries
+       (entry_id, wallet_id, transaction_id, type, amount)
+       VALUES ($1, $2, $3, 'DEBIT', $4)`,
+      [uuidv7(), senderWalletId, transferId, amount],
+    );
+  }
+
   describe('DLQ Admin API', () => {
     it('should list empty DLQ entries when no failures exist', async () => {
       const response = await request(walletApp.getHttpServer())
@@ -173,7 +195,7 @@ describe('Dead Letter Queue (e2e)', () => {
   });
 
   describe('DLQ Replay', () => {
-    it('should successfully replay a DLQ entry when wallet exists', async () => {
+    it('replays a closed-credit refund backed by a committed debit', async () => {
       // 1. Create wallet
       const userId = uuidv7();
       const walletResponse = await request(walletApp.getHttpServer())
@@ -186,6 +208,8 @@ describe('Dead Letter Queue (e2e)', () => {
       const dlqId = uuidv7();
       const transferId = uuidv7();
       const refundAmount = 5000;
+      const receiverWalletId = uuidv7();
+      await seedRefund(transferId, walletId, receiverWalletId, refundAmount);
 
       await walletDataSource.query(
         `INSERT INTO dead_letter_queue 
@@ -196,7 +220,8 @@ describe('Dead Letter Queue (e2e)', () => {
           dlqId,
           JSON.stringify({
             transferId,
-            walletId: uuidv7(), // Original receiver
+            protocolVersion: 2,
+            walletId: receiverWalletId,
             reason: 'Wallet not found',
             senderWalletId: walletId, // Sender to refund
             amount: refundAmount,
@@ -233,7 +258,7 @@ describe('Dead Letter Queue (e2e)', () => {
       expect(dlqAfter[0].processed_at).not.toBeNull();
     });
 
-    it('should fail replay when wallet does not exist', async () => {
+    it('refuses legacy replay rather than minting money from an old payload', async () => {
       // Create DLQ entry for non-existent wallet
       const dlqId = uuidv7();
       const nonExistentWalletId = uuidv7();
@@ -262,7 +287,7 @@ describe('Dead Letter Queue (e2e)', () => {
         .expect(200);
 
       expect(replayResponse.body.success).toBe(false);
-      expect(replayResponse.body.message).toContain('Wallet not found');
+      expect(replayResponse.body.message).toContain('Legacy monetary message');
 
       // DLQ entry should be marked as FAILED
       const dlqAfter = await walletDataSource.query(
@@ -285,6 +310,8 @@ describe('Dead Letter Queue (e2e)', () => {
       const dlqId = uuidv7();
       const transferId = uuidv7();
       const refundAmount = 5000;
+      const receiverWalletId = uuidv7();
+      await seedRefund(transferId, walletId, receiverWalletId, refundAmount);
 
       await walletDataSource.query(
         `INSERT INTO dead_letter_queue 
@@ -295,7 +322,8 @@ describe('Dead Letter Queue (e2e)', () => {
           dlqId,
           JSON.stringify({
             transferId,
-            walletId: uuidv7(),
+            protocolVersion: 2,
+            walletId: receiverWalletId,
             reason: 'Wallet not found',
             senderWalletId: walletId,
             amount: refundAmount,

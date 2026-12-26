@@ -1,177 +1,106 @@
+import { readFile } from 'node:fs/promises';
+import { jest } from '@jest/globals';
 import type { INestApplication } from '@nestjs/common';
-import { ValidationPipe, Logger } from '@nestjs/common';
-import type { TestingModule } from '@nestjs/testing';
+import { SchedulerRegistry } from '@nestjs/schedule';
 import { Test } from '@nestjs/testing';
-import { type MicroserviceOptions, Transport } from '@nestjs/microservices';
+import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
 import { DataSource } from 'typeorm';
-import request from 'supertest';
 import { v7 as uuidv7 } from 'uuid';
-import { AppModule as TransactionAppModule } from '../apps/transaction-service/src/app.module';
-import { AppModule as WalletAppModule } from '../apps/wallet-service/src/app.module';
-import { SagaTimeoutService } from '../apps/transaction-service/src/application/services/saga-timeout.service';
+import type { Consumer } from 'kafkajs';
+import request from 'supertest';
+import {
+  generateRefundTransactionId,
+  KAFKA_TOPICS,
+  LedgerEntryType,
+  OutboxEventType,
+  parseMoney,
+  parseTransferId,
+  parseWalletId,
+} from '@app/common';
+import { AppModule as TransactionModule } from '../apps/transaction-service/src/app.module';
+import { AppModule as WalletModule } from '../apps/wallet-service/src/app.module';
+import {
+  Transfer,
+  TransferStatus,
+} from '../apps/transaction-service/src/domain/entities/transfer.entity';
 import {
   TRANSFER_REPOSITORY,
   type TransferRepository,
 } from '../apps/transaction-service/src/domain/repositories/transfer.repository';
+import { WalletTransferRepository } from '../apps/wallet-service/src/infrastructure/persistence/wallet-transfer.repository';
+import { WalletTransferOrmEntity } from '../apps/wallet-service/src/infrastructure/persistence/wallet-transfer.orm-entity';
+import { WalletOrmEntity } from '../apps/wallet-service/src/infrastructure/persistence/wallet.orm-entity';
+import { WalletLedgerEntryOrmEntity } from '../apps/wallet-service/src/infrastructure/persistence/wallet-ledger-entry.orm-entity';
+import {
+  WalletTransferConflict,
+  WalletTransferStatus,
+  type WalletTransferContext,
+} from '../apps/wallet-service/src/domain/entities/wallet-transfer';
+import { WalletTransferService } from '../apps/wallet-service/src/application/services/wallet-transfer.service';
+import { OutboxPublisherService as TransactionPublisher } from '../apps/transaction-service/src/application/services/outbox-publisher.service';
+import { OutboxPublisherService as WalletPublisher } from '../apps/wallet-service/src/application/services/outbox-publisher.service';
+import { KafkaProducerService as TransactionProducer } from '../apps/transaction-service/src/infrastructure/messaging/kafka.producer.service';
+import { KafkaProducerService as WalletProducer } from '../apps/wallet-service/src/infrastructure/messaging/kafka.producer.service';
 
-/**
- * Saga Timeout E2E Tests
- *
- * Tests the saga timeout recovery mechanism for stuck transfers.
- * Uses direct database manipulation to create test scenarios where
- * transfers are "stuck" in non-terminal states past their timeout.
- *
- * Recovery Strategy:
- * - PENDING → FAILED: Debit never happened, safe to fail
- * - DEBITED → FAILED + compensation: Must refund sender
- *
- * Prerequisites:
- * - PostgreSQL running with wallet_db and transaction_db databases
- * - Kafka running on localhost:9092
- *
- * Run with: npm run test:e2e -- test/saga-timeout.e2e-spec.ts
- */
-describe('Saga Timeout Recovery (e2e)', () => {
+const ENTRY_POINTS = [
+  'initiate',
+  'credit',
+  'recover',
+  'handleRefund',
+  'replay',
+] as const;
+const DECISION_LOCK = 'SELECT%"wallet_transfers"%FOR UPDATE%';
+const SAME_WALLET = { receiverWalletId: 'same as sender' };
+
+describe('Wallet-owned timeout recovery (e2e)', () => {
   let transactionApp: INestApplication;
   let walletApp: INestApplication;
-  let transactionDataSource: DataSource;
-  let walletDataSource: DataSource;
-  let sagaTimeoutService: SagaTimeoutService;
-  const logger = new Logger('SagaTimeoutE2ETest');
+  let transactionDb: DataSource;
+  let walletDb: DataSource;
+  let transfers: TransferRepository;
+  let wallets: WalletTransferRepository;
+  let context: WalletTransferContext;
+  let walletConsumer: Consumer;
+  const walletGroup = `recovery-wallet-${uuidv7()}`;
 
-  // Use unique consumer groups per test run to avoid cross-test contamination
-  const testRunId = Date.now().toString(36);
-  const transactionConsumerGroup = `transaction-service-group-timeout-${testRunId}`;
-  const walletConsumerGroup = `wallet-service-group-timeout-${testRunId}`;
-
-  const maxWaitMs = 5_000;
-  const pollIntervalMs = 50;
-
-  // Helper to wait for transfer status with polling delay
-  const waitForTransferStatus = async (
-    transferId: string,
-    expectedStatus: string,
-  ): Promise<void> => {
-    const startTime = Date.now();
-    while (Date.now() - startTime < maxWaitMs) {
-      const result = await transactionDataSource.query(
-        'SELECT status FROM transfers WHERE transfer_id = $1',
-        [transferId],
-      );
-      if (result.length > 0 && result[0].status === expectedStatus) {
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    }
-    throw new Error(
-      `Transfer did not reach status ${expectedStatus} within ${String(maxWaitMs)}ms`,
-    );
-  };
-
-  // Helper to wait for wallet balance with polling delay
-  const waitForBalance = async (
-    walletId: string,
-    expectedBalance: number,
-  ): Promise<void> => {
-    const startTime = Date.now();
-    while (Date.now() - startTime < maxWaitMs) {
-      const result = await walletDataSource.query(
-        'SELECT balance FROM wallets WHERE wallet_id = $1',
-        [walletId],
-      );
-      if (result.length > 0 && Number(result[0].balance) === expectedBalance) {
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    }
-    throw new Error(
-      `Wallet did not reach balance ${String(expectedBalance)} within ${String(maxWaitMs)}ms`,
-    );
-  };
+  async function start(
+    app: INestApplication,
+    groupId: string,
+  ): Promise<Consumer> {
+    const server = app.connectMicroservice<MicroserviceOptions>({
+      transport: Transport.KAFKA,
+      options: {
+        client: { brokers: [process.env['KAFKA_BROKER'] ?? 'localhost:9092'] },
+        consumer: {
+          groupId,
+          sessionTimeout: 6000,
+          heartbeatInterval: 100,
+          rebalanceTimeout: 5000,
+        },
+      },
+    });
+    await app.startAllMicroservices();
+    await app.init();
+    const scheduler = app.get(SchedulerRegistry);
+    for (const key of scheduler.getIntervals()) scheduler.deleteInterval(key);
+    for (const job of scheduler.getCronJobs().values()) await job.stop();
+    const [, consumer] = server.unwrap<[unknown, Consumer, unknown]>();
+    return consumer;
+  }
 
   beforeAll(async () => {
-    const kafkaBroker = process.env['KAFKA_BROKER'] ?? 'localhost:9092';
-
-    // Bootstrap Transaction Service
-    const transactionModule: TestingModule = await Test.createTestingModule({
-      imports: [TransactionAppModule],
-    }).compile();
-
-    transactionApp = transactionModule.createNestApplication();
-    transactionApp.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
-
-    transactionApp.connectMicroservice<MicroserviceOptions>({
-      transport: Transport.KAFKA,
-      options: {
-        client: {
-          clientId: 'transaction-service-consumer-timeout',
-          brokers: [kafkaBroker],
-          retry: {
-            initialRetryTime: 100,
-            retries: 5,
-          },
-          connectionTimeout: 1000,
-        },
-        consumer: {
-          groupId: transactionConsumerGroup,
-          sessionTimeout: 6000,
-          heartbeatInterval: 100,
-          rebalanceTimeout: 5000,
-        },
-      },
-    });
-
-    await transactionApp.startAllMicroservices();
-    await transactionApp.init();
-    transactionDataSource = transactionApp.get(DataSource);
-    sagaTimeoutService = transactionApp.get(SagaTimeoutService);
-
-    // Bootstrap Wallet Service
-    const walletModule: TestingModule = await Test.createTestingModule({
-      imports: [WalletAppModule],
-    }).compile();
-
-    walletApp = walletModule.createNestApplication();
-    walletApp.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        forbidNonWhitelisted: true,
-        transform: true,
-      }),
-    );
-
-    walletApp.connectMicroservice<MicroserviceOptions>({
-      transport: Transport.KAFKA,
-      options: {
-        client: {
-          clientId: 'wallet-service-consumer-timeout',
-          brokers: [kafkaBroker],
-          retry: {
-            initialRetryTime: 100,
-            retries: 5,
-          },
-          connectionTimeout: 1000,
-        },
-        consumer: {
-          groupId: walletConsumerGroup,
-          sessionTimeout: 6000,
-          heartbeatInterval: 100,
-          rebalanceTimeout: 5000,
-        },
-      },
-    });
-
-    await walletApp.startAllMicroservices();
-    await walletApp.init();
-    walletDataSource = walletApp.get(DataSource);
-
-    logger.debug('Test services initialized for timeout tests');
+    transactionApp = (
+      await Test.createTestingModule({ imports: [TransactionModule] }).compile()
+    ).createNestApplication();
+    walletApp = (
+      await Test.createTestingModule({ imports: [WalletModule] }).compile()
+    ).createNestApplication();
+    await start(transactionApp, `recovery-transaction-${uuidv7()}`);
+    walletConsumer = await start(walletApp, walletGroup);
+    transactionDb = transactionApp.get(DataSource);
+    walletDb = walletApp.get(DataSource);
+    transfers = transactionApp.get<TransferRepository>(TRANSFER_REPOSITORY);
+    wallets = walletApp.get(WalletTransferRepository);
   }, 60000);
 
   afterAll(async () => {
@@ -180,287 +109,929 @@ describe('Saga Timeout Recovery (e2e)', () => {
   }, 30000);
 
   beforeEach(async () => {
-    // Clean up tables before each test
-    await transactionDataSource.query('TRUNCATE TABLE transfers CASCADE');
-    await walletDataSource.query(
-      'TRUNCATE TABLE wallet_ledger_entries, wallets, dead_letter_queue CASCADE',
+    await transactionDb.query('TRUNCATE transfers, outbox CASCADE');
+    await walletDb.query(
+      'TRUNCATE wallet_transfers, wallet_ledger_entries, wallets, outbox, dead_letter_queue CASCADE',
+    );
+    context = {
+      transferId: newTransferId(),
+      senderWalletId: parseWalletId(uuidv7()),
+      receiverWalletId: parseWalletId(uuidv7()),
+      amount: parseMoney(500),
+    };
+    await walletDb.getRepository(WalletOrmEntity).insert([
+      { walletId: context.senderWalletId, userId: uuidv7(), balance: 1000 },
+      { walletId: context.receiverWalletId, userId: uuidv7(), balance: 0 },
+    ]);
+  });
+
+  function newTransferId() {
+    return parseTransferId(uuidv7());
+  }
+
+  async function balances() {
+    const sender = await walletDb
+      .getRepository(WalletOrmEntity)
+      .findOneByOrFail({ walletId: context.senderWalletId });
+    const receiver = await walletDb
+      .getRepository(WalletOrmEntity)
+      .findOneByOrFail({ walletId: context.receiverWalletId });
+    return [sender.balance, receiver.balance];
+  }
+
+  async function expiredTransfer() {
+    const transfer = Transfer.initiate({
+      ...context,
+      createdAt: new Date(Date.now() - 120_000),
+      timeoutAt: new Date(Date.now() - 60_000),
+    });
+    await transfers.save(transfer);
+    return transfer.state.transferId;
+  }
+
+  async function expireContext() {
+    context = { ...context, transferId: await expiredTransfer() };
+  }
+
+  async function ledger(type: LedgerEntryType) {
+    await walletDb.getRepository(WalletLedgerEntryOrmEntity).insert({
+      entryId: uuidv7(),
+      type,
+      amount: context.amount,
+      walletId:
+        type === LedgerEntryType.CREDIT
+          ? context.receiverWalletId
+          : context.senderWalletId,
+      transactionId:
+        type === LedgerEntryType.REFUND
+          ? generateRefundTransactionId(context.transferId)
+          : context.transferId,
+    });
+  }
+
+  async function waitForLock(queryPattern: string) {
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const waiting = await walletDb.query<{ count: string }[]>(
+        `SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1`,
+        [queryPattern],
+      );
+      if (Number(waiting[0]?.count) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Operation did not reach lock: ${queryPattern}`);
+  }
+
+  async function waitFor(condition: () => Promise<boolean>) {
+    const deadline = Date.now() + 10_000;
+    while (!(await condition())) {
+      if (Date.now() > deadline)
+        throw new Error('Timed out waiting for recovery');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  it('does not fail or refund an overdue transfer without wallet confirmation', async () => {
+    await expireContext();
+    await transfers.requestDueRecoveries(100, 60_000);
+    expect((await transfers.findById(context.transferId))?.state.status).toBe(
+      'PENDING',
+    );
+    expect(await balances()).toEqual([1000, 0]);
+    const events = await transactionDb.query(
+      'SELECT event_type FROM outbox WHERE event_type <> $1',
+      [OutboxEventType.TRANSFER_INITIATED],
+    );
+    expect(events).toEqual([
+      { event_type: OutboxEventType.TRANSFER_RECOVERY_REQUESTED },
+    ]);
+  });
+
+  it('cancels before initiation and suppresses every late debit/credit', async () => {
+    await wallets.recover(context);
+    await wallets.initiate(context);
+    await wallets.credit(context);
+    await wallets.recover(context);
+    expect(await balances()).toEqual([1000, 0]);
+    expect(
+      await walletDb.getRepository(WalletLedgerEntryOrmEntity).count(),
+    ).toBe(0);
+  });
+
+  /** Holds an uncommitted cancellation until the competitor waits on its lock. */
+  async function cancelBefore(
+    compete: () => Promise<void>,
+    competitorLock: string,
+  ) {
+    const blocker = walletDb.createQueryRunner();
+    await blocker.connect();
+    await blocker.query('SELECT pg_advisory_lock(38001)');
+    await walletDb.query(`CREATE FUNCTION pause_test_cancellation() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN
+        IF NEW.status IN ('FAILED', 'REFUND_PENDING') THEN
+          PERFORM pg_advisory_xact_lock(38001);
+        END IF;
+        RETURN NEW;
+      END $$`);
+    await walletDb.query(`CREATE TRIGGER pause_test_cancellation BEFORE UPDATE ON wallet_transfers
+      FOR EACH ROW EXECUTE FUNCTION pause_test_cancellation()`);
+    const cancellation = wallets.cancel(context);
+    let competitor: Promise<void> | undefined;
+    try {
+      await waitForLock('UPDATE "wallet_transfers"%');
+      competitor = compete();
+      await waitForLock(competitorLock);
+      await blocker.query('SELECT pg_advisory_unlock(38001)');
+      await Promise.all([cancellation, competitor]);
+    } finally {
+      await blocker.query('SELECT pg_advisory_unlock(38001)');
+      await Promise.allSettled(
+        competitor ? [cancellation, competitor] : [cancellation],
+      );
+      await blocker.release();
+      await walletDb.query(
+        'DROP TRIGGER pause_test_cancellation ON wallet_transfers',
+      );
+      await walletDb.query('DROP FUNCTION pause_test_cancellation()');
+    }
+  }
+
+  it('cancellation committing first fences a concurrently waiting initiation', async () => {
+    await cancelBefore(
+      () => wallets.initiate(context),
+      'INSERT INTO "wallet_transfers"%',
+    );
+    expect(await balances()).toEqual([1000, 0]);
+    expect(
+      await walletDb.getRepository(WalletLedgerEntryOrmEntity).count(),
+    ).toBe(0);
+  }, 15000);
+
+  it('cancellation committing first fences a concurrently waiting credit', async () => {
+    await wallets.initiate(context);
+    await cancelBefore(() => wallets.credit(context), DECISION_LOCK);
+    expect(await balances()).toEqual([500, 0]);
+    await wallets.recover(context);
+    expect(await balances()).toEqual([1000, 0]);
+  }, 15000);
+
+  it('initiation committing first is observed and refunded by concurrent recovery', async () => {
+    const blocker = walletDb.createQueryRunner();
+    await blocker.connect();
+    await blocker.startTransaction();
+    await blocker.manager.getRepository(WalletOrmEntity).findOneOrFail({
+      where: { walletId: context.senderWalletId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    const initiation = wallets.initiate(context);
+    let recovery: Promise<void> | undefined;
+    try {
+      await waitForLock('UPDATE "wallets"%');
+      recovery = wallets.recover(context);
+      await waitForLock('INSERT INTO "wallet_transfers"%');
+      await blocker.commitTransaction();
+      await Promise.all([initiation, recovery]);
+      expect(await balances()).toEqual([1000, 0]);
+      expect(
+        await walletDb.getRepository(WalletLedgerEntryOrmEntity).count(),
+      ).toBe(2);
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction();
+      await Promise.allSettled(
+        recovery ? [initiation, recovery] : [initiation],
+      );
+      await blocker.release();
+    }
+  }, 15000);
+
+  it('credit winning the lock completes and can never be refunded', async () => {
+    await wallets.initiate(context);
+    await wallets.credit(context);
+    await wallets.recover(context);
+    await expect(wallets.refund(context)).rejects.toThrow(
+      'receiver was credited',
+    );
+    expect(await balances()).toEqual([500, 500]);
+  });
+
+  it('cancellation winning the lock blocks credit and refunds exactly once', async () => {
+    await wallets.initiate(context);
+    await wallets.cancel(context);
+    // Simulated crash boundary: closure committed, refund has not run.
+    await wallets.credit(context);
+    expect(await balances()).toEqual([500, 0]);
+    await Promise.all([wallets.recover(context), wallets.recover(context)]);
+    expect(await balances()).toEqual([1000, 0]);
+    expect(
+      await walletDb.getRepository(WalletLedgerEntryOrmEntity).count({
+        where: { type: LedgerEntryType.REFUND },
+      }),
+    ).toBe(1);
+  });
+
+  it('serializes duplicate initiation and credit before the ledger check', async () => {
+    await Promise.all([wallets.initiate(context), wallets.initiate(context)]);
+    await Promise.all([wallets.credit(context), wallets.credit(context)]);
+    expect(await balances()).toEqual([500, 500]);
+    const events = await walletDb.query(
+      'SELECT event_type FROM outbox ORDER BY created_at',
+    );
+    expect(events).toEqual([
+      { event_type: OutboxEventType.WALLET_DEBITED },
+      { event_type: OutboxEventType.WALLET_CREDITED },
+    ]);
+  });
+
+  it('does not translate a ledger database fault into a business rejection', async () => {
+    await walletDb.query(`CREATE FUNCTION reject_test_ledger() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN
+        RAISE EXCEPTION 'Injected ledger outage';
+      END $$`);
+    await walletDb.query(`CREATE TRIGGER reject_test_ledger BEFORE INSERT ON wallet_ledger_entries
+      FOR EACH ROW EXECUTE FUNCTION reject_test_ledger()`);
+    try {
+      await expect(
+        walletApp.get(WalletTransferService).initiate({
+          ...context,
+          protocolVersion: 2,
+          timestamp: new Date().toISOString(),
+        }),
+      ).rejects.toThrow('Injected ledger outage');
+      expect(await balances()).toEqual([1000, 0]);
+      expect(
+        await walletDb.getRepository(WalletTransferOrmEntity).count(),
+      ).toBe(0);
+      expect(await walletDb.query('SELECT id FROM outbox')).toHaveLength(0);
+    } finally {
+      await walletDb.query(
+        'DROP TRIGGER reject_test_ledger ON wallet_ledger_entries',
+      );
+      await walletDb.query('DROP FUNCTION reject_test_ledger()');
+    }
+  });
+
+  it.each([LedgerEntryType.CREDIT, LedgerEntryType.REFUND])(
+    'rolls back a %s database fault without reopening a cancelled credit',
+    async (type) => {
+      await wallets.initiate(context);
+      if (type === LedgerEntryType.REFUND) await wallets.cancel(context);
+      await walletDb.query(`CREATE FUNCTION reject_test_movement() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Injected movement outage'; END $$`);
+      await walletDb.query(`CREATE TRIGGER reject_test_movement BEFORE INSERT ON wallet_ledger_entries
+        FOR EACH ROW WHEN (NEW.type = '${type}') EXECUTE FUNCTION reject_test_movement()`);
+      try {
+        await expect(
+          type === LedgerEntryType.CREDIT
+            ? wallets.credit(context)
+            : wallets.refund(context),
+        ).rejects.toThrow('Injected movement outage');
+        expect(await balances()).toEqual([500, 0]);
+        const decision = await walletDb
+          .getRepository(WalletTransferOrmEntity)
+          .findOneByOrFail({ transferId: context.transferId });
+        expect(decision.status).toBe(
+          type === LedgerEntryType.CREDIT ? 'DEBITED' : 'REFUND_PENDING',
+        );
+        expect(await walletDb.query('SELECT event_type FROM outbox')).toEqual([
+          { event_type: OutboxEventType.WALLET_DEBITED },
+        ]);
+      } finally {
+        await walletDb.query(
+          'DROP TRIGGER reject_test_movement ON wallet_ledger_entries',
+        );
+        await walletDb.query('DROP FUNCTION reject_test_movement()');
+      }
+      await wallets.recover(context);
+      expect(await balances()).toEqual([1000, 0]);
+    },
+  );
+
+  it('recovery racing a normal credit rejection refunds only once', async () => {
+    await wallets.initiate(context);
+    await walletDb
+      .getRepository(WalletOrmEntity)
+      .delete(context.receiverWalletId);
+    await Promise.all([wallets.credit(context), wallets.recover(context)]);
+    await walletApp.get(WalletTransferService).handleRefund({
+      ...context,
+      walletId: context.receiverWalletId,
+      protocolVersion: 2,
+      reason: 'Wallet not found',
+      timestamp: new Date().toISOString(),
+    });
+    const sender = await walletDb
+      .getRepository(WalletOrmEntity)
+      .findOneByOrFail({
+        walletId: context.senderWalletId,
+      });
+    expect(sender.balance).toBe(1000);
+    expect(
+      await walletDb.getRepository(WalletLedgerEntryOrmEntity).count({
+        where: { type: LedgerEntryType.REFUND },
+      }),
+    ).toBe(1);
+  });
+
+  it('credit committing first fences a concurrently waiting recovery', async () => {
+    await wallets.initiate(context);
+    const blocker = walletDb.createQueryRunner();
+    await blocker.connect();
+    await blocker.startTransaction();
+    // Block the credit's balance update after it has taken the decision lock.
+    await blocker.manager.getRepository(WalletOrmEntity).findOneOrFail({
+      where: { walletId: context.receiverWalletId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    const credit = wallets.credit(context);
+    let recovery: Promise<void> | undefined;
+    try {
+      await waitForLock('UPDATE "wallets"%');
+      recovery = wallets.recover(context);
+      await waitForLock(DECISION_LOCK);
+      await blocker.commitTransaction();
+      await Promise.all([credit, recovery]);
+      expect(await balances()).toEqual([500, 500]);
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction();
+      await blocker.release();
+      await Promise.allSettled(recovery ? [credit, recovery] : [credit]);
+    }
+  }, 15000);
+
+  it('rolls back contradictory bootstrap on every retry and persists quarantine separately', async () => {
+    await ledger(LedgerEntryType.DEBIT);
+    await ledger(LedgerEntryType.CREDIT);
+    await ledger(LedgerEntryType.REFUND);
+    const service = walletApp.get(WalletTransferService);
+    const event = {
+      ...context,
+      protocolVersion: 2 as const,
+      timestamp: new Date().toISOString(),
+    };
+    await service.recover(event);
+    await service.recover(event);
+    expect(await walletDb.getRepository(WalletTransferOrmEntity).count()).toBe(
+      0,
+    );
+    expect(
+      await walletDb.query('SELECT id FROM dead_letter_queue'),
+    ).toHaveLength(2);
+    expect(await balances()).toEqual([1000, 0]);
+  });
+
+  it('does not commit a placeholder for a missing-decision continuation', async () => {
+    await expect(wallets.credit(context)).rejects.toThrow(
+      'Missing wallet transfer decision',
+    );
+    expect(await walletDb.getRepository(WalletTransferOrmEntity).count()).toBe(
+      0,
     );
   });
 
-  describe('PENDING Timeout Recovery', () => {
-    it('should mark stuck PENDING transfer as FAILED', async () => {
-      // 1. Create a transfer directly in DB with expired timeout
-      const transferId = uuidv7();
-      const senderWalletId = uuidv7();
-      const receiverWalletId = uuidv7();
-      const pastTimeout = new Date(Date.now() - 60000); // 1 minute ago
-
-      await transactionDataSource.query(
-        `INSERT INTO transfers 
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'PENDING', $5, $5, $5)`,
-        [transferId, senderWalletId, receiverWalletId, 5000, pastTimeout],
-      );
-
-      // 2. Manually trigger the timeout handler
-      await sagaTimeoutService.handleStuckTransfers();
-
-      // 3. Verify transfer is now FAILED
-      const result = await transactionDataSource.query(
-        'SELECT status, failure_reason FROM transfers WHERE transfer_id = $1',
-        [transferId],
-      );
-
-      expect(result[0].status).toBe('FAILED');
-      expect(result[0].failure_reason).toContain('Saga timeout');
-    });
-
-    it('should not affect non-timed-out PENDING transfers', async () => {
-      // 1. Create a transfer with future timeout
-      const transferId = uuidv7();
-      const senderWalletId = uuidv7();
-      const receiverWalletId = uuidv7();
-      const futureTimeout = new Date(Date.now() + 60000); // 1 minute from now
-
-      await transactionDataSource.query(
-        `INSERT INTO transfers 
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'PENDING', $5, NOW(), NOW())`,
-        [transferId, senderWalletId, receiverWalletId, 5000, futureTimeout],
-      );
-
-      // 2. Trigger timeout handler
-      await sagaTimeoutService.handleStuckTransfers();
-
-      // 3. Verify transfer is still PENDING
-      const result = await transactionDataSource.query(
-        'SELECT status FROM transfers WHERE transfer_id = $1',
-        [transferId],
-      );
-
-      expect(result[0].status).toBe('PENDING');
-    });
+  it('rejects changed immutable context without moving money', async () => {
+    await wallets.initiate(context);
+    await expect(
+      wallets.credit({ ...context, amount: parseMoney(100) }),
+    ).rejects.toBeInstanceOf(WalletTransferConflict);
+    expect(await balances()).toEqual([500, 0]);
   });
 
-  describe('DEBITED Timeout Recovery with Compensation', () => {
-    it('does not enqueue a refund when credit wins against a stale timeout', async () => {
-      const transferId = uuidv7();
-      const deadline = new Date(Date.now() + 60000);
-      await transactionDataSource.query(
-        `INSERT INTO transfers
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, 5000, 'DEBITED', $4, NOW(), NOW())`,
-        [transferId, uuidv7(), uuidv7(), deadline],
-      );
-
-      const repository =
-        transactionApp.get<TransferRepository>(TRANSFER_REPOSITORY);
-      const snapshot = await repository.findById(transferId);
-      const credit = snapshot?.recordCredit();
-      const timeout = snapshot?.expire(new Date(deadline.getTime() + 1));
-      if (!credit || !timeout)
-        throw new Error('Expected two competing changes');
-      expect(await repository.save(credit)).toBe(true);
-      expect(await repository.save(timeout)).toBe(false);
-      expect((await repository.findById(transferId))?.state.status).toBe(
-        'COMPLETED',
-      );
-      const events = await transactionDataSource.query(
-        'SELECT event_type FROM outbox WHERE aggregate_id = $1',
-        [transferId],
-      );
-      expect(events).toEqual([{ event_type: 'TransferCompleted' }]);
-    });
-
-    it('should mark stuck DEBITED transfer as FAILED and trigger refund', async () => {
-      // 1. Create sender wallet with balance (simulating post-debit state)
-      const userId = uuidv7();
-      const walletResponse = await request(walletApp.getHttpServer())
-        .post('/wallets')
-        .send({ userId })
-        .expect(201);
-      const senderWalletId = walletResponse.body.walletId as string;
-
-      // 2. Set up a balance that represents state AFTER debit
-      const initialBalance = 5000; // Remaining after debit
-      const transferAmount = 3000;
-      await walletDataSource.query(
-        'UPDATE wallets SET balance = $1 WHERE wallet_id = $2',
-        [initialBalance, senderWalletId],
-      );
-
-      // 3. Create a stuck DEBITED transfer in DB
-      const transferId = uuidv7();
-      const receiverWalletId = uuidv7();
-      const pastTimeout = new Date(Date.now() - 60000);
-
-      await transactionDataSource.query(
-        `INSERT INTO transfers 
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'DEBITED', $5, $5, $5)`,
-        [
-          transferId,
-          senderWalletId,
-          receiverWalletId,
-          transferAmount,
-          pastTimeout,
-        ],
-      );
-
-      // 4. Create corresponding debit ledger entry (simulating successful debit)
-      await walletDataSource.query(
-        `INSERT INTO wallet_ledger_entries 
-         (entry_id, wallet_id, transaction_id, type, amount, created_at)
-         VALUES ($1, $2, $3, 'DEBIT', $4, NOW())`,
-        [uuidv7(), senderWalletId, transferId, transferAmount],
-      );
-
-      // 5. Trigger timeout handler
-      await sagaTimeoutService.handleStuckTransfers();
-
-      // 6. Verify transfer is now FAILED
-      await waitForTransferStatus(transferId, 'FAILED');
-
-      const transferResult = await transactionDataSource.query(
-        'SELECT status, failure_reason FROM transfers WHERE transfer_id = $1',
-        [transferId],
-      );
-      expect(transferResult[0].status).toBe('FAILED');
-      expect(transferResult[0].failure_reason).toContain('Saga timeout');
-
-      // 7. Wait for compensation (refund) to complete
-      const expectedBalance = initialBalance + transferAmount;
-      await waitForBalance(senderWalletId, expectedBalance);
-
-      // 8. Verify wallet balance was refunded
-      const walletAfter = await request(walletApp.getHttpServer())
-        .get(`/wallets/${senderWalletId}`)
-        .expect(200);
-      expect(walletAfter.body.balance).toBe(expectedBalance);
-
-      // 9. Verify refund ledger entry exists
-      const refundEntries = await walletDataSource.query(
-        `SELECT * FROM wallet_ledger_entries 
-         WHERE wallet_id = $1 AND type = 'REFUND'`,
-        [senderWalletId],
-      );
-      expect(refundEntries).toHaveLength(1);
-      expect(Number(refundEntries[0].amount)).toBe(transferAmount);
-    }, 30000);
-
-    it('should handle timeout compensation idempotently (no double refund)', async () => {
-      // 1. Create sender wallet
-      const userId = uuidv7();
-      const walletResponse = await request(walletApp.getHttpServer())
-        .post('/wallets')
-        .send({ userId })
-        .expect(201);
-      const senderWalletId = walletResponse.body.walletId as string;
-
-      const initialBalance = 5000;
-      const transferAmount = 2000;
-      await walletDataSource.query(
-        'UPDATE wallets SET balance = $1 WHERE wallet_id = $2',
-        [initialBalance, senderWalletId],
-      );
-
-      // 2. Create stuck DEBITED transfer
-      const transferId = uuidv7();
-      const receiverWalletId = uuidv7();
-      const pastTimeout = new Date(Date.now() - 60000);
-
-      await transactionDataSource.query(
-        `INSERT INTO transfers 
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'DEBITED', $5, $5, $5)`,
-        [
-          transferId,
-          senderWalletId,
-          receiverWalletId,
-          transferAmount,
-          pastTimeout,
-        ],
-      );
-
-      // 3. Create debit ledger entry
-      await walletDataSource.query(
-        `INSERT INTO wallet_ledger_entries 
-         (entry_id, wallet_id, transaction_id, type, amount, created_at)
-         VALUES ($1, $2, $3, 'DEBIT', $4, NOW())`,
-        [uuidv7(), senderWalletId, transferId, transferAmount],
-      );
-
-      // 4. Trigger timeout handler TWICE
-      await sagaTimeoutService.handleStuckTransfers();
-      await new Promise((resolve) => setTimeout(resolve, 100)); // Wait for events
-      await sagaTimeoutService.handleStuckTransfers();
-
-      // 5. Wait for compensation to complete before checking entries
-      const expectedBalance = initialBalance + transferAmount;
-      await waitForBalance(senderWalletId, expectedBalance);
-
-      // 6. Verify only ONE refund entry exists (idempotent)
-      const refundEntries = await walletDataSource.query(
-        `SELECT * FROM wallet_ledger_entries 
-         WHERE wallet_id = $1 AND type = 'REFUND'`,
-        [senderWalletId],
-      );
-      expect(refundEntries).toHaveLength(1);
-
-      // 8. Verify correct final balance (not double-refunded)
-      const walletAfter = await request(walletApp.getHttpServer())
-        .get(`/wallets/${senderWalletId}`)
-        .expect(200);
-      expect(walletAfter.body.balance).toBe(expectedBalance);
-    }, 30000);
+  it.each([
+    [[], 'FAILED'],
+    [[LedgerEntryType.DEBIT], 'FAILED'],
+    [[LedgerEntryType.DEBIT, LedgerEntryType.CREDIT], 'COMPLETED'],
+    [[LedgerEntryType.DEBIT, LedgerEntryType.REFUND], 'FAILED'],
+  ])('recovers consistent legacy evidence %j as %s', async (types, status) => {
+    for (const type of types) await ledger(type);
+    await wallets.recover(context);
+    expect(
+      (
+        await walletDb.getRepository(WalletTransferOrmEntity).findOneByOrFail({
+          transferId: context.transferId,
+        })
+      ).status,
+    ).toBe(status);
   });
 
-  describe('Completed/Failed Transfers', () => {
-    it('should not affect COMPLETED transfers', async () => {
-      // Create a completed transfer with expired timeout
-      const transferId = uuidv7();
-      const pastTimeout = new Date(Date.now() - 60000);
-
-      await transactionDataSource.query(
-        `INSERT INTO transfers 
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $5, $5)`,
-        [transferId, uuidv7(), uuidv7(), 5000, pastTimeout],
-      );
-
-      // Trigger timeout handler
-      await sagaTimeoutService.handleStuckTransfers();
-
-      // Verify still COMPLETED
-      const result = await transactionDataSource.query(
-        'SELECT status FROM transfers WHERE transfer_id = $1',
-        [transferId],
-      );
-      expect(result[0].status).toBe('COMPLETED');
-    });
-
-    it('should not affect already FAILED transfers', async () => {
-      // Create a failed transfer with expired timeout
-      const transferId = uuidv7();
-      const pastTimeout = new Date(Date.now() - 60000);
-
-      await transactionDataSource.query(
-        `INSERT INTO transfers 
-         (transfer_id, sender_wallet_id, receiver_wallet_id, amount, status, failure_reason, timeout_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'FAILED', 'Original failure', $5, $5, $5)`,
-        [transferId, uuidv7(), uuidv7(), 5000, pastTimeout],
-      );
-
-      // Trigger timeout handler
-      await sagaTimeoutService.handleStuckTransfers();
-
-      // Verify still FAILED with original reason
-      const result = await transactionDataSource.query(
-        'SELECT status, failure_reason FROM transfers WHERE transfer_id = $1',
-        [transferId],
-      );
-      expect(result[0].status).toBe('FAILED');
-      expect(result[0].failure_reason).toBe('Original failure');
-    });
+  it('quarantines legacy initiation and refuses legacy DLQ replay', async () => {
+    const service = walletApp.get(WalletTransferService);
+    await service.initiate({ ...context, timestamp: new Date().toISOString() });
+    await expect(
+      service.refund({
+        ...context,
+        walletId: context.receiverWalletId,
+        reason: 'Old timeout',
+        timestamp: new Date().toISOString(),
+      }),
+    ).rejects.toThrow('Legacy monetary message');
+    expect(await balances()).toEqual([1000, 0]);
+    expect(await walletDb.getRepository(WalletTransferOrmEntity).count()).toBe(
+      0,
+    );
+    expect(
+      await walletDb.query('SELECT id FROM dead_letter_queue'),
+    ).toHaveLength(1);
   });
+
+  /** Delivers unchecked input the way Kafka or an HTTP replay would. */
+  async function deliver(
+    entry: (typeof ENTRY_POINTS)[number],
+    input: Record<keyof WalletTransferContext, unknown>,
+  ) {
+    const service = walletApp.get(WalletTransferService);
+    const walletId =
+      entry === 'credit' ? input.senderWalletId : input.receiverWalletId;
+    const event = {
+      ...input,
+      walletId,
+      protocolVersion: 2,
+      reason: 'Wallet not found',
+      timestamp: new Date().toISOString(),
+    } as never;
+    if (entry !== 'replay') return service[entry](event);
+    const id = uuidv7();
+    await walletDb.query(
+      `INSERT INTO dead_letter_queue
+         (id, original_topic, original_payload, error_message, attempt_count, status, created_at)
+       VALUES ($1, $2, $3, 'Refund failed', 3, 'PENDING', now())`,
+      [id, KAFKA_TOPICS.WALLET_CREDIT_FAILED, JSON.stringify(event)],
+    );
+    const { body } = await request(walletApp.getHttpServer())
+      .post(`/admin/dlq/${id}/replay`)
+      .expect(200);
+    return body.message as string;
+  }
+
+  it.each(ENTRY_POINTS)('%s accepts uppercase UUIDs', async (entry) => {
+    if (entry !== 'initiate') await wallets.initiate(context);
+    if (entry === 'handleRefund' || entry === 'replay')
+      await wallets.cancel(context);
+    await deliver(entry, {
+      transferId: context.transferId.toUpperCase(),
+      senderWalletId: context.senderWalletId.toUpperCase(),
+      receiverWalletId: context.receiverWalletId.toUpperCase(),
+      amount: context.amount,
+    });
+    expect(await balances()).toEqual(
+      { initiate: [500, 0], credit: [500, 500] }[entry as string] ?? [1000, 0],
+    );
+    expect(
+      await walletDb.query('SELECT status FROM dead_letter_queue'),
+    ).toEqual(entry === 'replay' ? [{ status: 'PROCESSED' }] : []);
+    const events = await walletDb.query<
+      { aggregate_id: string; payload: { transferId: string } }[]
+    >('SELECT aggregate_id, payload FROM outbox');
+    for (const event of events) {
+      expect(event.aggregate_id).toBe(context.transferId);
+      expect(event.payload.transferId).toBe(context.transferId);
+    }
+  });
+
+  it.each(
+    ENTRY_POINTS.flatMap((entry) =>
+      [
+        { transferId: 'not-a-uuid' },
+        { senderWalletId: 7 },
+        { receiverWalletId: null },
+        { amount: 2 ** 53 },
+        SAME_WALLET,
+      ].map((invalid) => [entry, invalid] as const),
+    ),
+  )('%s refuses %j without moving money', async (entry, invalid) => {
+    const reply = await deliver(entry, {
+      ...context,
+      ...(invalid === SAME_WALLET
+        ? { receiverWalletId: context.senderWalletId.toUpperCase() }
+        : invalid),
+    });
+    if (entry === 'replay') expect(reply).toMatch(/must be (a|different)/);
+    expect(await balances()).toEqual([1000, 0]);
+    expect(await walletDb.getRepository(WalletTransferOrmEntity).count()).toBe(
+      0,
+    );
+    expect(await walletDb.query('SELECT id FROM outbox')).toHaveLength(0);
+    const deadLetters = await walletDb.query(
+      'SELECT status, error_message FROM dead_letter_queue',
+    );
+    expect(deadLetters).toEqual([
+      entry === 'replay'
+        ? { status: 'FAILED', error_message: 'Refund failed' }
+        : {
+            status: 'PENDING',
+            error_message: expect.stringMatching(/must be (a|different)/),
+          },
+    ]);
+  });
+
+  it.each(['initiate', 'credit', 'recover', 'handleRefund'] as const)(
+    '%s quarantines an empty message',
+    async (entry) => {
+      await walletApp.get(WalletTransferService)[entry](null as never);
+      expect(
+        await walletDb.query('SELECT original_payload FROM dead_letter_queue'),
+      ).toEqual([{ original_payload: {} }]);
+    },
+  );
+
+  it('processes a valid message queued behind a malformed one', async () => {
+    const event = {
+      ...context,
+      protocolVersion: 2,
+      timestamp: new Date().toISOString(),
+    };
+    const producer = transactionApp.get(TransactionProducer);
+    for (const amount of [2 ** 53, context.amount])
+      await producer.publish(
+        KAFKA_TOPICS.TRANSFER_INITIATED,
+        context.transferId,
+        { ...event, amount },
+      );
+    await waitFor(async () => (await balances())[0] === 500);
+    expect(
+      await walletDb.query(
+        `SELECT id FROM dead_letter_queue
+         WHERE original_payload->>'transferId' = $1`,
+        [context.transferId],
+      ),
+    ).toHaveLength(1);
+  }, 20000);
+
+  it('claims other due transfers alongside an old row with an unsafe amount', async () => {
+    const old = await expiredTransfer();
+    await expireContext();
+    await transactionDb.query(
+      'UPDATE transfers SET amount = 9007199254740993 WHERE transfer_id = $1',
+      [old],
+    );
+    expect(await transfers.requestDueRecoveries(100, 60_000)).toBe(2);
+  });
+
+  it('creates the ledger index with the maintenance SQL and keeps it on schema sync', async () => {
+    const script = await readFile('docker/timeout-recovery-schema.sql', 'utf8');
+    const walletSql = script
+      .split('\\connect :wallet_database')[1]
+      ?.replace(':"wallet_role"', 'CURRENT_USER');
+    if (!walletSql) throw new Error('Wallet section missing from script');
+    const indexes = () =>
+      walletDb.query<{ indexdef: string }[]>(
+        `SELECT indexdef FROM pg_indexes
+         WHERE indexname = 'wallet_ledger_transaction_id_idx'`,
+      );
+    const expected = [
+      {
+        indexdef: expect.stringMatching(
+          /^CREATE INDEX .*wallet_ledger_entries .*\(transaction_id\)$/,
+        ),
+      },
+    ];
+    await walletDb.query('DROP INDEX wallet_ledger_transaction_id_idx');
+    try {
+      await walletDb.query(walletSql);
+      expect(await indexes()).toEqual(expected);
+    } finally {
+      await walletDb.synchronize();
+    }
+    expect(await indexes()).toEqual(expected);
+  });
+
+  it('claims old deadlines once per interval across concurrent schedulers without starvation', async () => {
+    await expireContext();
+    await expiredTransfer();
+    const claims = await Promise.all([
+      transfers.requestDueRecoveries(1, 60_000),
+      transfers.requestDueRecoveries(1, 60_000),
+    ]);
+    expect(claims.reduce((a, b) => a + b, 0)).toBe(2);
+    expect(await transfers.requestDueRecoveries(100, 60_000)).toBe(0);
+    expect(
+      await transactionDb.query('SELECT id FROM outbox WHERE event_type = $1', [
+        OutboxEventType.TRANSFER_RECOVERY_REQUESTED,
+      ]),
+    ).toHaveLength(2);
+    // Simulate the next retry interval while the first two remain unresolved.
+    await transactionDb.query(
+      `UPDATE transfers SET next_recovery_at = clock_timestamp() - interval '1 second'`,
+    );
+    const newcomer = await expiredTransfer();
+    expect(await transfers.requestDueRecoveries(1, 60_000)).toBe(1);
+    const [newRequest] = await transactionDb.query<{ aggregate_id: string }[]>(
+      'SELECT aggregate_id FROM outbox WHERE event_type = $1 ORDER BY created_at DESC LIMIT 1',
+      [OutboxEventType.TRANSFER_RECOVERY_REQUESTED],
+    );
+    expect(newRequest?.aggregate_id).toBe(newcomer);
+    expect(await transfers.requestDueRecoveries(1, 60_000)).toBe(1);
+    expect(await transfers.requestDueRecoveries(1, 60_000)).toBe(1);
+    expect(await transfers.requestDueRecoveries(1, 60_000)).toBe(0);
+  });
+
+  it('rolls back the scheduling claim when its outbox insert fails', async () => {
+    await expireContext();
+    await transactionDb.query(`CREATE FUNCTION reject_test_recovery() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN
+        RAISE EXCEPTION 'Injected outbox outage';
+      END $$`);
+    await transactionDb.query(`CREATE TRIGGER reject_test_recovery BEFORE INSERT ON outbox
+      FOR EACH ROW EXECUTE FUNCTION reject_test_recovery()`);
+    try {
+      await expect(transfers.requestDueRecoveries(100, 60_000)).rejects.toThrow(
+        'Injected outbox outage',
+      );
+      const rows = await transactionDb.query<
+        { next_recovery_at: Date | null }[]
+      >('SELECT next_recovery_at FROM transfers WHERE transfer_id = $1', [
+        context.transferId,
+      ]);
+      expect(rows[0]?.next_recovery_at).toBeNull();
+    } finally {
+      await transactionDb.query('DROP TRIGGER reject_test_recovery ON outbox');
+      await transactionDb.query('DROP FUNCTION reject_test_recovery()');
+    }
+    expect(await transfers.requestDueRecoveries(100, 60_000)).toBe(1);
+  });
+
+  it('awaits broker confirmation and retains an outbox row after rejection in both services', async () => {
+    await expireContext();
+    await wallets.initiate(context);
+    for (const [db, publisher, producer] of [
+      [
+        transactionDb,
+        transactionApp.get(TransactionPublisher),
+        transactionApp.get(TransactionProducer),
+      ],
+      [walletDb, walletApp.get(WalletPublisher), walletApp.get(WalletProducer)],
+    ] as const) {
+      const batches = jest.spyOn(db, 'transaction');
+      const send = jest
+        .spyOn(producer, 'publish')
+        .mockRejectedValueOnce(new Error('Broker down'));
+      try {
+        await publisher.processOutbox();
+        expect(
+          await db.query('SELECT id FROM outbox WHERE published_at IS NULL'),
+        ).toHaveLength(1);
+        let confirm: () => void = () => {
+          throw new Error('Publish has not started');
+        };
+        let started: () => void = () => {
+          throw new Error('Wait has not been initialized');
+        };
+        const publishing = new Promise<void>((resolve) => {
+          started = resolve;
+        });
+        send.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              confirm = resolve;
+              started();
+            }),
+        );
+        const pending = publisher.processOutbox();
+        await publishing;
+        await Promise.all(
+          Array.from({ length: 30 }, () => publisher.processOutbox()),
+        );
+        expect(batches).toHaveBeenCalledTimes(2);
+        expect(
+          await db.query('SELECT id FROM outbox WHERE published_at IS NULL'),
+        ).toHaveLength(1);
+        confirm();
+        await pending;
+        expect(
+          await db.query('SELECT id FROM outbox WHERE published_at IS NULL'),
+        ).toHaveLength(0);
+      } finally {
+        send.mockRestore();
+        batches.mockRestore();
+      }
+    }
+  });
+
+  it('recovers an already credited wallet through Kafka and ignores a legacy failure', async () => {
+    await expireContext();
+    await wallets.initiate(context);
+    await wallets.credit(context);
+    await transactionApp
+      .get(TransactionProducer)
+      .publish(KAFKA_TOPICS.WALLET_DEBIT_FAILED, context.transferId, {
+        transferId: context.transferId,
+        reason: 'Old duplicate error',
+      });
+    await transfers.requestDueRecoveries(100, 60_000);
+    await transactionApp.get(TransactionPublisher).processOutbox();
+    const deadline = Date.now() + 10_000;
+    while (
+      (await transfers.findById(context.transferId))?.state.status !==
+      TransferStatus.COMPLETED
+    ) {
+      if (Date.now() > deadline)
+        throw new Error('Recovery did not settle through Kafka');
+      await walletApp.get(WalletPublisher).processOutbox();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(await balances()).toEqual([500, 500]);
+    expect(
+      await walletDb.getRepository(WalletLedgerEntryOrmEntity).count({
+        where: { type: LedgerEntryType.REFUND },
+      }),
+    ).toBe(0);
+  }, 20000);
+
+  it('redelivers after a wallet database error while unrelated recovery progresses', async () => {
+    const producer = transactionApp.get(TransactionProducer);
+    const marker = { ...context, transferId: newTransferId() };
+    await wallets.cancel(marker);
+    const original = wallets.initiate.bind(wallets);
+    const seen = jest.spyOn(wallets, 'initiate');
+    try {
+      await producer.publish(
+        KAFKA_TOPICS.TRANSFER_INITIATED,
+        marker.transferId,
+        {
+          ...marker,
+          protocolVersion: 2,
+          timestamp: new Date().toISOString(),
+        },
+      );
+      await waitFor(() =>
+        Promise.resolve(
+          seen.mock.calls.some(
+            ([event]) => event.transferId === marker.transferId,
+          ),
+        ),
+      );
+      let fail = true;
+      seen.mockImplementation(async (event) => {
+        if (event.transferId === context.transferId && fail) {
+          fail = false;
+          throw new Error('Injected wallet database outage');
+        }
+        await original(event);
+      });
+      const unrelated = { ...context, transferId: newTransferId() };
+      await producer.publish(
+        KAFKA_TOPICS.TRANSFER_INITIATED,
+        context.transferId,
+        {
+          ...context,
+          protocolVersion: 2,
+          timestamp: new Date().toISOString(),
+        },
+      );
+      await producer.publish(
+        KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED,
+        unrelated.transferId,
+        {
+          ...unrelated,
+          protocolVersion: 2,
+          timestamp: new Date().toISOString(),
+        },
+      );
+      await waitFor(
+        async () =>
+          (
+            await walletDb
+              .getRepository(WalletTransferOrmEntity)
+              .findOneBy({ transferId: context.transferId })
+          )?.status === WalletTransferStatus.DEBITED &&
+          (
+            await walletDb
+              .getRepository(WalletTransferOrmEntity)
+              .findOneBy({ transferId: unrelated.transferId })
+          )?.status === WalletTransferStatus.FAILED,
+      );
+      expect(
+        seen.mock.calls.filter(
+          ([event]) => event.transferId === context.transferId,
+        ),
+      ).toHaveLength(2);
+    } finally {
+      seen.mockRestore();
+    }
+  }, 25000);
+
+  it('restarts after refund commit and broker acceptance without losing recovery or refunding twice', async () => {
+    await expireContext();
+    await wallets.initiate(context);
+    const producer = transactionApp.get(TransactionProducer);
+    const marker = { ...context, transferId: newTransferId() };
+    await producer.publish(
+      KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED,
+      marker.transferId,
+      {
+        ...marker,
+        protocolVersion: 2,
+        timestamp: new Date().toISOString(),
+      },
+    );
+    await waitFor(
+      async () =>
+        (
+          await walletDb
+            .getRepository(WalletTransferOrmEntity)
+            .findOneBy({ transferId: marker.transferId })
+        )?.status === WalletTransferStatus.FAILED,
+    );
+
+    const service = walletApp.get(WalletTransferService);
+    const original = service.recover.bind(service);
+    const delivery = jest
+      .spyOn(service, 'recover')
+      .mockImplementationOnce(async (event) => {
+        await original(event);
+        walletConsumer.pause([
+          { topic: KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED, partitions: [0] },
+        ]);
+        throw new Error('Crash before recovery offset acknowledgement');
+      });
+    await producer.publish(
+      KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED,
+      context.transferId,
+      {
+        ...context,
+        protocolVersion: 2,
+        timestamp: new Date().toISOString(),
+      },
+    );
+    await waitFor(() =>
+      Promise.resolve(
+        walletConsumer
+          .paused()
+          .some(
+            (entry) => entry.topic === KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED,
+          ),
+      ),
+    );
+    expect(
+      delivery.mock.calls.filter(
+        ([event]) => event.transferId === context.transferId,
+      ),
+    ).toHaveLength(1);
+
+    await walletDb.query(`CREATE FUNCTION reject_test_publication() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Crash after broker acceptance'; END $$`);
+    await walletDb.query(`CREATE TRIGGER reject_test_publication BEFORE UPDATE ON outbox
+      FOR EACH ROW EXECUTE FUNCTION reject_test_publication()`);
+    try {
+      await expect(
+        walletApp.get(WalletPublisher).processOutbox(),
+      ).rejects.toThrow('Crash after broker acceptance');
+      expect(
+        (
+          await walletDb.query(
+            'SELECT id FROM outbox WHERE published_at IS NULL',
+          )
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      await walletDb.query('DROP TRIGGER reject_test_publication ON outbox');
+      await walletDb.query('DROP FUNCTION reject_test_publication()');
+      delivery.mockRestore();
+    }
+    await walletApp.close();
+    walletApp = (
+      await Test.createTestingModule({ imports: [WalletModule] }).compile()
+    ).createNestApplication();
+    const replay = jest.spyOn(walletApp.get(WalletTransferService), 'recover');
+    walletConsumer = await start(walletApp, walletGroup);
+    walletDb = walletApp.get(DataSource);
+    wallets = walletApp.get(WalletTransferRepository);
+    try {
+      await waitFor(() =>
+        Promise.resolve(
+          replay.mock.calls.some(
+            ([event]) => event.transferId === context.transferId,
+          ),
+        ),
+      );
+      await waitFor(
+        async () =>
+          (
+            await walletDb.query(
+              'SELECT id FROM outbox WHERE aggregate_id = $1 AND event_type = $2',
+              [context.transferId, OutboxEventType.WALLET_TRANSFER_RECOVERED],
+            )
+          ).length >= 2,
+      );
+      await walletApp.get(WalletPublisher).processOutbox();
+      await waitFor(
+        async () =>
+          (await transfers.findById(context.transferId))?.state.status ===
+          TransferStatus.FAILED,
+      );
+      expect(await balances()).toEqual([1000, 0]);
+      expect(
+        await walletDb.getRepository(WalletLedgerEntryOrmEntity).count({
+          where: { type: LedgerEntryType.REFUND },
+        }),
+      ).toBe(1);
+      expect(
+        await transactionDb.query(
+          'SELECT id FROM outbox WHERE aggregate_id = $1 AND event_type = $2',
+          [context.transferId, OutboxEventType.TRANSFER_FAILED],
+        ),
+      ).toHaveLength(1);
+    } finally {
+      replay.mockRestore();
+    }
+  }, 40000);
 });

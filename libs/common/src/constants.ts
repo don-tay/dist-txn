@@ -1,6 +1,8 @@
 // Kafka Topics
 export const KAFKA_TOPICS = {
   TRANSFER_INITIATED: 'transfer.initiated',
+  TRANSFER_RECOVERY_REQUESTED: 'transfer.recovery-requested',
+  WALLET_TRANSFER_RECOVERED: 'wallet.transfer-recovered',
   WALLET_DEBITED: 'wallet.debited',
   WALLET_DEBIT_FAILED: 'wallet.debit-failed',
   WALLET_CREDITED: 'wallet.credited',

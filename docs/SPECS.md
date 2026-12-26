@@ -41,7 +41,6 @@ Each service follows Domain-Driven Design with clear layer separation:
 apps/{service}/src/
 ├── domain/                    # Domain Layer (core business logic)
 │   ├── entities/              # Domain entities (Wallet, Transfer)
-│   ├── value-objects/         # Immutable value types (Money, WalletId)
 │   ├── events/                # Domain events
 │   ├── services/              # Domain services
 │   └── repositories/          # Repository interfaces (ports)
@@ -57,6 +56,9 @@ apps/{service}/src/
     └── http/                  # REST controllers
 ```
 
+Both services share `Money`, `WalletId` and `TransferId` from
+`libs/common/src/value-objects.ts`. That module has no framework dependencies.
+
 **Layer Dependencies (Dependency Rule):**
 
 ```
@@ -70,7 +72,7 @@ Infrastructure (implements Domain interfaces)
 | Concept | Implementation |
 | ------- | -------------- |
 | Aggregate Root | `Wallet` (owns WalletLedgerEntry), `Transfer` |
-| Value Object | `Money`, `WalletId`, `TransferId` |
+| Value Object | `Money`, `WalletId`, `TransferId` (branded primitives in `libs/common`) |
 | Domain Event | `WalletDebited`, `TransferInitiated` |
 | Repository | Interface in domain, implementation in infrastructure |
 | Domain Service | Business logic spanning multiple aggregates |
@@ -95,6 +97,17 @@ app.useGlobalPipes(
 export class CreateWalletDto {
   @IsUUID()
   userId!: string;
+}
+```
+
+For fields with a value object, use `@ParseWith` in the transaction service
+instead of separate rules. It parses the value and rejects anything the parser
+would not return, so the DTO holds value objects once `ValidationPipe` succeeds:
+
+```typescript
+export class GetTransferParams {
+  @ParseWith(parseTransferId)
+  transferId!: TransferId;
 }
 ```
 
@@ -477,7 +490,11 @@ interface DlqMessage {
 
 ### Phase 6: Saga Timeout & Stuck State Recovery
 
-**Problem**: If `wallet.debited` is published but `wallet.credited`/`wallet.credit-failed` is never received (network partition, consumer crash), the transfer stays in `DEBITED` forever.
+**Current protocol:** [Wallet-owned timeout recovery](TIMEOUT_RECOVERY.md).
+Timeouts request reconciliation; they never directly fail a transfer or request
+a refund based solely on the transaction service's snapshot.
+
+**Problem**: If `wallet.debited` is published but `wallet.credited`/`wallet.credit-failed` is never received (network partition, consumer crash), the transfer can stay in `DEBITED`. A delayed notification does not prove the wallet operation failed.
 
 **Systems Concepts**:
 - Distributed state machine design
@@ -499,8 +516,8 @@ const SAGA_TIMEOUT_MS = 60_000; // 1 minute for learning; production would be lo
 
 | Current Status | Timeout Action | Rationale |
 |----------------|----------------|-----------|
-| `PENDING` | → `FAILED` | No debit recorded. A delayed `wallet.debited` or credit result can still arrive after this |
-| `DEBITED` | → Trigger compensation | Must refund sender |
+| `PENDING` | Request wallet recovery | Wallet atomically cancels a not-yet-started transfer or confirms its actual outcome |
+| `DEBITED` | Request wallet recovery | Wallet serializes credit against cancellation; only a debit without credit may be refunded |
 
 **Scheduled Job**:
 ```sql
@@ -511,8 +528,9 @@ WHERE status IN ('PENDING', 'DEBITED')
 ```
 
 **Success Criteria**:
-- Transfers stuck in `DEBITED` for > timeout are auto-compensated
-- Transfers stuck in `PENDING` are marked `FAILED`
+- Overdue transfers remain nonterminal until the wallet confirms completion or cancellation
+- Cancelled transfers cannot debit or credit when delayed messages arrive
+- A credited transfer is never refunded by timeout recovery
 - Manual test: kill Wallet Service mid-saga, observe timeout recovery
 
 ---
@@ -661,7 +679,7 @@ Using incremental development with TDD (test-driven development):
 1. Write e2e test: create transfer, prevent completion, verify timeout recovery
 2. Add `timeout_at` column to Transfer entity
 3. Implement scheduled job to detect stuck sagas
-4. Implement timeout handling (fail PENDING, compensate DEBITED)
+4. Implement timeout handling by requesting wallet reconciliation for overdue PENDING and DEBITED transfers
 5. Assert e2e tests pass
 
 ### Phase 7: Outbox Pattern ✅

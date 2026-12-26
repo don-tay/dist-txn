@@ -1,10 +1,11 @@
+import { parseMoney, parseWalletId } from '@app/common';
+import { validate as isUuid } from 'uuid';
 import { Transfer, TransferEventType, TransferStatus } from './transfer.entity';
 
 const details = {
-  transferId: 'transfer',
-  senderWalletId: 'sender',
-  receiverWalletId: 'receiver',
-  amount: 500,
+  senderWalletId: parseWalletId('01a2ae10-0082-7028-b9d1-2adf68948e9c'),
+  receiverWalletId: parseWalletId('01a2ae10-0082-7028-b9d1-2adf68948e9d'),
+  amount: parseMoney(500),
   createdAt: new Date(0),
   timeoutAt: new Date(1000),
 };
@@ -15,12 +16,6 @@ describe('Transfer', () => {
   const debited = pending.recordDebit();
   if (!debited) throw new Error('Expected a pending transfer to accept debit');
 
-  it.each([0, -1, 1.5])('rejects amount %s', (amount) => {
-    expect(() => Transfer.initiate({ ...details, amount })).toThrow(
-      'positive integer',
-    );
-  });
-
   it('rejects transfers to the same wallet', () => {
     expect(() =>
       Transfer.initiate({
@@ -29,6 +24,21 @@ describe('Transfer', () => {
       }),
     ).toThrow('different');
   });
+
+  it('creates its own ID', () => {
+    const { state } = Transfer.initiate(details);
+    expect(state).toMatchObject(details);
+    expect(isUuid(state.transferId)).toBe(true);
+    expect(state.transferId).not.toBe(pending.state.transferId);
+  });
+
+  it.each(['REFUND_PENDING', 'PENDING', 'completed', undefined, null, 1])(
+    'does not settle on the unconfirmed recovery status %s',
+    (status) => {
+      for (const transfer of [pending, debited])
+        expect(transfer.recordRecovery({ status, reason: null })).toBeNull();
+    },
+  );
 
   it('records initiation once and completes after debit', () => {
     expect(pending.state.status).toBe(TransferStatus.PENDING);
@@ -64,15 +74,22 @@ describe('Transfer', () => {
     }
   });
 
-  it('requests a refund only if a debited transfer times out', () => {
-    expect(debited.expire(details.timeoutAt)).toBeNull();
-    expect(pending.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
-      TransferEventType.FAILED,
-    ]);
-    expect(debited.expire(expiredAt)?.events.map((e) => e.type)).toEqual([
-      TransferEventType.FAILED,
-      TransferEventType.REFUND_REQUESTED,
-    ]);
+  it('requests wallet recovery without guessing a terminal timeout outcome', () => {
+    expect(debited.requestRecovery(new Date(999))).toBeNull();
+    for (const transfer of [pending, debited]) {
+      const recovery = transfer.requestRecovery(expiredAt);
+      expect(recovery?.state.status).toBe(transfer.state.status);
+      expect(recovery?.events).toEqual([
+        { type: TransferEventType.RECOVERY_REQUESTED },
+      ]);
+    }
+    expect(
+      pending.recordRecovery({ status: 'COMPLETED', reason: null })?.state
+        .status,
+    ).toBe(TransferStatus.COMPLETED);
+    expect(
+      pending.recordRecovery({ status: 'FAILED', reason: 'Cancelled' })?.events,
+    ).toEqual([{ type: TransferEventType.FAILED, reason: 'Cancelled' }]);
   });
 
   it.each([
@@ -86,6 +103,6 @@ describe('Transfer', () => {
     expect(transfer.rejectDebit('late')).toBeNull();
     expect(transfer.recordCredit()).toBeNull();
     expect(transfer.rejectCredit('late')).toBeNull();
-    expect(transfer.expire(expiredAt)).toBeNull();
+    expect(transfer.requestRecovery(expiredAt)).toBeNull();
   });
 });

@@ -1,9 +1,16 @@
-import { IsUUID, IsInt, Min, Validate } from 'class-validator';
+import {
+  parseMoney,
+  parseWalletId,
+  type Money,
+  type WalletId,
+} from '@app/common';
+import { Validate } from 'class-validator';
 import type {
   ValidationArguments,
   ValidatorConstraintInterface,
 } from 'class-validator';
 import { ValidatorConstraint } from 'class-validator';
+import { ParseWith } from './parse-with.decorator';
 
 @ValidatorConstraint({ name: 'differentWallets', async: false })
 class DifferentWalletsConstraint implements ValidatorConstraintInterface {
@@ -21,14 +28,13 @@ class DifferentWalletsConstraint implements ValidatorConstraintInterface {
  * Request DTO for initiating a new transfer.
  */
 export class CreateTransferDto {
-  @IsUUID()
-  senderWalletId!: string;
+  @ParseWith(parseWalletId)
+  senderWalletId!: WalletId;
 
-  @IsUUID()
+  @ParseWith(parseWalletId)
   @Validate(DifferentWalletsConstraint)
-  receiverWalletId!: string;
+  receiverWalletId!: WalletId;
 
-  @IsInt()
-  @Min(1, { message: 'amount must be a positive integer' })
-  amount!: number;
+  @ParseWith(parseMoney)
+  amount!: Money;
 }

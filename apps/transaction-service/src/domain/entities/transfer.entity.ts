@@ -1,3 +1,11 @@
+import {
+  parseTransferId,
+  type Money,
+  type TransferId,
+  type WalletId,
+} from '@app/common';
+import { v7 as uuidv7 } from 'uuid';
+
 export enum TransferStatus {
   PENDING = 'PENDING',
   DEBITED = 'DEBITED',
@@ -5,16 +13,13 @@ export enum TransferStatus {
   FAILED = 'FAILED',
 }
 
-interface TransferDetails {
-  readonly transferId: string;
-  readonly senderWalletId: string;
-  readonly receiverWalletId: string;
-  readonly amount: number;
+interface TransferState {
+  readonly transferId: TransferId;
+  readonly senderWalletId: WalletId;
+  readonly receiverWalletId: WalletId;
+  readonly amount: Money;
   readonly timeoutAt: Date;
   readonly createdAt: Date;
-}
-
-interface TransferState extends TransferDetails {
   readonly status: TransferStatus;
   readonly failureReason: string | null;
   readonly updatedAt: Date;
@@ -24,14 +29,14 @@ export enum TransferEventType {
   INITIATED = 'TransferInitiated',
   COMPLETED = 'TransferCompleted',
   FAILED = 'TransferFailed',
-  REFUND_REQUESTED = 'RefundRequested',
+  RECOVERY_REQUESTED = 'TransferRecoveryRequested',
 }
 
 type TransferEvent =
   | { type: TransferEventType.INITIATED }
   | { type: TransferEventType.COMPLETED }
   | { type: TransferEventType.FAILED; reason: string }
-  | { type: TransferEventType.REFUND_REQUESTED };
+  | { type: TransferEventType.RECOVERY_REQUESTED };
 
 export class Transfer {
   private constructor(
@@ -40,25 +45,40 @@ export class Transfer {
     readonly events: readonly TransferEvent[],
   ) {}
 
-  static initiate(details: TransferDetails): Transfer {
-    if (details.senderWalletId === details.receiverWalletId) {
+  static initiate({
+    senderWalletId,
+    receiverWalletId,
+    amount,
+    timeoutAt,
+    createdAt,
+  }: Pick<
+    TransferState,
+    'senderWalletId' | 'receiverWalletId' | 'amount' | 'timeoutAt' | 'createdAt'
+  >): Transfer {
+    if (senderWalletId === receiverWalletId) {
       throw new Error('Sender and receiver wallets must be different');
-    }
-    if (!Number.isInteger(details.amount) || details.amount <= 0) {
-      throw new Error('Transfer amount must be a positive integer');
     }
     return new Transfer(
       {
-        ...details,
+        transferId: parseTransferId(uuidv7()),
+        senderWalletId,
+        receiverWalletId,
+        amount,
+        timeoutAt,
+        createdAt,
         status: TransferStatus.PENDING,
         failureReason: null,
-        updatedAt: details.createdAt,
+        updatedAt: createdAt,
       },
       null,
       [{ type: TransferEventType.INITIATED }],
     );
   }
 
+  /**
+   * Trusts stored rows: old ones may hold an unsafe amount despite the `Money`
+   * type. Validating here would let one of them abort a whole recovery batch.
+   */
   static restore(state: TransferState): Transfer {
     return new Transfer(state, state.status, []);
   }
@@ -80,30 +100,39 @@ export class Transfer {
 
   rejectDebit(reason: string): Transfer | null {
     if (this.state.status !== TransferStatus.PENDING) return null;
-    return this.fail({ reason, now: new Date(), requestRefund: false });
+    return this.fail(reason, new Date());
   }
 
   rejectCredit(reason: string): Transfer | null {
     if (!this.canSettleCredit()) return null;
     // The wallet service already handles the refund on a credit rejection.
-    return this.fail({ reason, now: new Date(), requestRefund: false });
+    return this.fail(reason, new Date());
   }
 
-  expire(now: Date): Transfer | null {
-    if (now <= this.state.timeoutAt) return null;
-    switch (this.state.status) {
-      case TransferStatus.PENDING:
-        return this.fail({
-          reason: 'Saga timeout: debit not processed within timeout period',
-          now,
-          requestRefund: false,
-        });
-      case TransferStatus.DEBITED:
-        return this.fail({
-          reason: 'Saga timeout: credit not processed within timeout period',
-          now,
-          requestRefund: true,
-        });
+  requestRecovery(now: Date): Transfer | null {
+    if (now < this.state.timeoutAt || !this.canSettleCredit()) return null;
+    return this.transition(
+      this.state.status,
+      [{ type: TransferEventType.RECOVERY_REQUESTED }],
+      this.state.failureReason,
+      now,
+    );
+  }
+
+  /** Settles only on a confirmed terminal status; the message is unvalidated. */
+  recordRecovery(outcome: {
+    status: unknown;
+    reason: string | null;
+  }): Transfer | null {
+    if (!this.canSettleCredit()) return null;
+    switch (outcome.status) {
+      case TransferStatus.COMPLETED:
+        return this.recordCredit();
+      case TransferStatus.FAILED:
+        return this.fail(
+          outcome.reason ?? 'Wallet recovery: cancelled',
+          new Date(),
+        );
       default:
         return null;
     }
@@ -118,17 +147,10 @@ export class Transfer {
     );
   }
 
-  private fail(args: {
-    reason: string;
-    now: Date;
-    requestRefund: boolean;
-  }): Transfer {
-    const { reason, now, requestRefund } = args;
+  private fail(reason: string, now: Date): Transfer {
     const events: TransferEvent[] = [
       { type: TransferEventType.FAILED, reason },
     ];
-    if (requestRefund)
-      events.push({ type: TransferEventType.REFUND_REQUESTED });
     return this.transition(TransferStatus.FAILED, events, reason, now);
   }
 

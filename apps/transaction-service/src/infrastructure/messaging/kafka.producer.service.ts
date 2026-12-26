@@ -1,6 +1,7 @@
 import { Injectable, Inject, OnModuleInit, Logger } from '@nestjs/common';
 import { ClientKafka } from '@nestjs/microservices';
 import { KAFKA_CLIENT } from './kafka.constants';
+import { lastValueFrom } from 'rxjs';
 
 /**
  * Kafka producer service for publishing events.
@@ -29,8 +30,12 @@ export class KafkaProducerService implements OnModuleInit {
    * @param key - Message key for partitioning (ensures ordering per key)
    * @param payload - Event payload
    */
-  publish(topic: string, key: string, payload: Record<string, unknown>): void {
-    this.kafkaClient.emit(topic, { key, value: payload });
+  async publish(
+    topic: string,
+    key: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    await lastValueFrom(this.kafkaClient.emit(topic, { key, value: payload }));
     this.logger.debug(`Published to ${topic}: ${key}`);
   }
 }

@@ -4,3 +4,4 @@ export type * from './events.js';
 export * from './outbox.js';
 export * from './transformers.js';
 export * from './utils.js';
+export * from './value-objects.js';

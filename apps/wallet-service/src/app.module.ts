@@ -21,6 +21,9 @@ import { DlqController } from './interface/http/dlq.controller';
 import { DlqService } from './infrastructure/messaging/dlq.service';
 import { DEAD_LETTER_REPOSITORY } from './domain/repositories/dead-letter.repository';
 import { DeadLetterRepositoryImpl } from './infrastructure/persistence/dead-letter.repository.impl';
+import { WalletTransferOrmEntity } from './infrastructure/persistence/wallet-transfer.orm-entity';
+import { WalletTransferRepository } from './infrastructure/persistence/wallet-transfer.repository';
+import { WalletTransferService } from './application/services/wallet-transfer.service';
 
 @Module({
   imports: [
@@ -42,6 +45,7 @@ import { DeadLetterRepositoryImpl } from './infrastructure/persistence/dead-lett
         ),
         database: configService.get<string>('WALLET_DB_NAME', 'wallet_db'),
         entities: [
+          WalletTransferOrmEntity,
           WalletOrmEntity,
           WalletLedgerEntryOrmEntity,
           DeadLetterOrmEntity,
@@ -51,6 +55,7 @@ import { DeadLetterRepositoryImpl } from './infrastructure/persistence/dead-lett
       }),
     }),
     TypeOrmModule.forFeature([
+      WalletTransferOrmEntity,
       WalletOrmEntity,
       WalletLedgerEntryOrmEntity,
       DeadLetterOrmEntity,
@@ -67,6 +72,8 @@ import { DeadLetterRepositoryImpl } from './infrastructure/persistence/dead-lett
     KafkaEventHandler,
   ],
   providers: [
+    WalletTransferRepository,
+    WalletTransferService,
     WalletService,
     OutboxPublisherService,
     {

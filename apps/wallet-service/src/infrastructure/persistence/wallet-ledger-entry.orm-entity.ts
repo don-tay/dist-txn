@@ -13,6 +13,7 @@ import { WalletOrmEntity } from './wallet.orm-entity';
 
 @Entity('wallet_ledger_entries')
 @Index(['walletId', 'transactionId'], { unique: true })
+@Index('wallet_ledger_transaction_id_idx', ['transactionId'])
 export class WalletLedgerEntryOrmEntity {
   @PrimaryColumn('uuid', { name: 'entry_id' })
   @Expose()

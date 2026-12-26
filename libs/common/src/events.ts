@@ -5,7 +5,12 @@
  * Events carry full transfer context where needed for saga continuation.
  */
 
-export interface TransferInitiatedEvent {
+// Optional only for reading legacy backlog; new monetary producers always set 2.
+export interface MonetaryEvent {
+  readonly protocolVersion?: 2;
+}
+
+export interface TransferInitiatedEvent extends MonetaryEvent {
   readonly transferId: string;
   readonly senderWalletId: string;
   readonly receiverWalletId: string;
@@ -13,7 +18,7 @@ export interface TransferInitiatedEvent {
   readonly timestamp: string;
 }
 
-export interface WalletDebitedEvent {
+export interface WalletDebitedEvent extends MonetaryEvent {
   readonly transferId: string;
   readonly walletId: string;
   readonly amount: number;
@@ -22,21 +27,21 @@ export interface WalletDebitedEvent {
   readonly timestamp: string;
 }
 
-export interface WalletDebitFailedEvent {
+export interface WalletDebitFailedEvent extends MonetaryEvent {
   readonly transferId: string;
   readonly walletId: string;
   readonly reason: string;
   readonly timestamp: string;
 }
 
-export interface WalletCreditedEvent {
+export interface WalletCreditedEvent extends MonetaryEvent {
   readonly transferId: string;
   readonly walletId: string;
   readonly amount: number;
   readonly timestamp: string;
 }
 
-export interface WalletCreditFailedEvent {
+export interface WalletCreditFailedEvent extends MonetaryEvent {
   readonly transferId: string;
   readonly walletId: string;
   readonly reason: string;
@@ -47,7 +52,7 @@ export interface WalletCreditFailedEvent {
   readonly timestamp: string;
 }
 
-export interface WalletRefundedEvent {
+export interface WalletRefundedEvent extends MonetaryEvent {
   readonly transferId: string;
   readonly walletId: string;
   readonly amount: number;
@@ -62,5 +67,17 @@ export interface TransferCompletedEvent {
 export interface TransferFailedEvent {
   readonly transferId: string;
   readonly reason: string;
+  readonly timestamp: string;
+}
+
+export interface TransferRecoveryRequestedEvent extends TransferInitiatedEvent {
+  readonly protocolVersion: 2;
+}
+
+export interface WalletTransferRecoveredEvent extends MonetaryEvent {
+  readonly protocolVersion: 2;
+  readonly transferId: string;
+  readonly status: 'COMPLETED' | 'FAILED';
+  readonly reason: string | null;
   readonly timestamp: string;
 }

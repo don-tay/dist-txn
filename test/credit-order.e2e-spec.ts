@@ -1,4 +1,11 @@
-import { KAFKA_TOPICS, OutboxEventType } from '@app/common';
+import {
+  KAFKA_TOPICS,
+  OutboxEventType,
+  parseMoney,
+  parseTransferId,
+  parseWalletId,
+  type TransferId,
+} from '@app/common';
 import { jest } from '@jest/globals';
 import type { INestApplication } from '@nestjs/common';
 import { type MicroserviceOptions, Transport } from '@nestjs/microservices';
@@ -52,13 +59,13 @@ describe('Credit before debit (e2e)', () => {
     await app.close();
   }, 30000);
 
-  async function createTransfer(): Promise<string> {
+  async function createTransfer(): Promise<TransferId> {
     const { transferId } = await service.createTransfer(
-      uuidv7(),
-      uuidv7(),
-      500,
+      parseWalletId(uuidv7()),
+      parseWalletId(uuidv7()),
+      parseMoney(500),
     );
-    return transferId;
+    return parseTransferId(transferId);
   }
 
   // A fixed partition guarantees that messages in one topic share an order.
@@ -68,7 +75,11 @@ describe('Credit before debit (e2e)', () => {
       messages: transferIds.map((transferId) => ({
         key: transferId,
         partition: 0,
-        value: JSON.stringify({ transferId, reason: 'Credit rejected' }),
+        value: JSON.stringify({
+          transferId,
+          protocolVersion: 2,
+          reason: 'Credit rejected',
+        }),
       })),
     });
   }
@@ -131,6 +142,57 @@ describe('Credit before debit (e2e)', () => {
       await waitForStatus(marker, TransferStatus.DEBITED);
       expect(await statusOf(transferId)).toBe(status);
       expect(await resultEvents(transferId)).toEqual([eventType]);
+    },
+    25000,
+  );
+
+  it.each([
+    [KAFKA_TOPICS.WALLET_DEBITED, TransferStatus.DEBITED],
+    [KAFKA_TOPICS.WALLET_DEBIT_FAILED, TransferStatus.FAILED],
+    [KAFKA_TOPICS.WALLET_CREDITED, TransferStatus.COMPLETED],
+    [KAFKA_TOPICS.WALLET_CREDIT_FAILED, TransferStatus.FAILED],
+    [KAFKA_TOPICS.WALLET_TRANSFER_RECOVERED, TransferStatus.COMPLETED],
+  ])(
+    'skips unusable %s messages without blocking the partition',
+    async (topic, status) => {
+      // A new group starts at the latest offset until its first commit.
+      const first = await createTransfer();
+      const unconfirmed = await createTransfer();
+      const last = await createTransfer();
+      const result = { protocolVersion: 2, reason: null, status: 'COMPLETED' };
+      const publish = (payloads: unknown[]) =>
+        producer.send({
+          topic,
+          messages: payloads.map((payload) => ({
+            partition: 0,
+            value: payload === null ? null : JSON.stringify(payload),
+          })),
+        });
+      await publish([{ ...result, transferId: first }]);
+      await waitForStatus(first, status);
+      await publish([
+        null,
+        'text',
+        result,
+        ...['not-a-uuid', null, 7].map((transferId) => ({
+          ...result,
+          transferId,
+        })),
+        ...(topic === KAFKA_TOPICS.WALLET_TRANSFER_RECOVERED
+          ? ['REFUND_PENDING', undefined].map((unknown) => ({
+              ...result,
+              transferId: unconfirmed,
+              status: unknown,
+            }))
+          : []),
+        { ...result, transferId: last },
+      ]);
+      await waitForStatus(last, status);
+      expect(await statusOf(unconfirmed)).toBe(TransferStatus.PENDING);
+      if (topic === KAFKA_TOPICS.WALLET_TRANSFER_RECOVERED) {
+        await publish([{ ...result, transferId: unconfirmed }]);
+        await waitForStatus(unconfirmed, TransferStatus.COMPLETED);
+      }
     },
     25000,
   );
