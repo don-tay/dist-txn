@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { jest } from '@jest/globals';
 import type { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import { Test } from '@nestjs/testing';
 import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
@@ -13,11 +14,13 @@ import {
   KAFKA_TOPICS,
   LedgerEntryType,
   OutboxEventType,
+  OutboxRetentionService,
   parseMoney,
   parseTransferId,
   parseWalletId,
 } from '@app/common';
 import { AppModule as TransactionModule } from '../apps/transaction-service/src/app.module';
+import { SagaTimeoutService } from '../apps/transaction-service/src/application/services/saga-timeout.service';
 import { AppModule as WalletModule } from '../apps/wallet-service/src/app.module';
 import {
   Transfer,
@@ -922,6 +925,97 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     expect(await indexes()).toEqual(expected);
   });
 
+  it.each(['transaction', 'wallet'])(
+    'prunes only expired, unlocked publications in bounded batches (%s)',
+    async (service) => {
+      const app = service === 'transaction' ? transactionApp : walletApp;
+      const db = app.get(DataSource);
+      expect(app.get(OutboxRetentionService)).toBeDefined();
+      const config = new ConfigService({ OUTBOX_RETENTION_DAYS: '7' });
+      const cleanup = new OutboxRetentionService(db, config);
+      const replica = new OutboxRetentionService(db, config);
+      await db.query(`
+        INSERT INTO outbox (id, aggregate_type, aggregate_id, event_type, payload, created_at, published_at)
+        SELECT gen_random_uuid(), 'test', gen_random_uuid(), n::text, '{}',
+               now() - interval '30 days',
+               CASE WHEN n = 0 THEN NULL WHEN n = 1 THEN now() - interval '6 days'
+                    ELSE now() - interval '8 days' + n * interval '1 second' END
+        FROM generate_series(0, 3002) n`);
+      const remaining = () =>
+        db.query<{ event_type: string }[]>(
+          'SELECT event_type FROM outbox ORDER BY event_type::int',
+        );
+      const blocker = db.createQueryRunner();
+      await blocker.startTransaction();
+      try {
+        await blocker.query(
+          "SELECT id FROM outbox WHERE event_type = '2' FOR UPDATE",
+        );
+        await cleanup.prune();
+        const rows = await remaining();
+        expect(rows).toHaveLength(2003);
+        expect(rows.slice(0, 4).map((row) => row.event_type)).toEqual([
+          '0',
+          '1',
+          '2',
+          '1003',
+        ]);
+        await Promise.all([cleanup.prune(), replica.prune()]);
+        expect(await remaining()).toEqual([
+          { event_type: '0' },
+          { event_type: '1' },
+          { event_type: '2' },
+        ]);
+      } finally {
+        await blocker.rollbackTransaction();
+        await blocker.release();
+      }
+      await cleanup.prune();
+      expect(await remaining()).toEqual([
+        { event_type: '0' },
+        { event_type: '1' },
+      ]);
+      await db.query('TRUNCATE outbox');
+    },
+  );
+
+  it('persists capped recovery delays from each claim and stops on settlement', async () => {
+    await expireContext();
+    const scheduler = transactionApp.get(SagaTimeoutService);
+    const delays = [10, 20, 40, 80, 160, 300, 300];
+    for (const [index, seconds] of delays.entries()) {
+      if (index > 0) {
+        await transactionDb.query(
+          "UPDATE transfers SET next_recovery_at = now() - interval '1 second'",
+        );
+      }
+      await scheduler.handleStuckTransfers();
+      await scheduler.handleStuckTransfers();
+      const rows = await transactionDb.query(
+        `SELECT recovery_attempts, next_recovery_at - max(o.created_at) = $1::int * interval '1 second' AS correct_delay,
+                count(*)::int AS requests
+         FROM transfers t JOIN outbox o ON o.aggregate_id = t.transfer_id
+         WHERE o.event_type = $2 GROUP BY recovery_attempts, next_recovery_at`,
+        [seconds, OutboxEventType.TRANSFER_RECOVERY_REQUESTED],
+      );
+      expect(rows).toEqual([
+        {
+          recovery_attempts: index + 1,
+          correct_delay: true,
+          requests: index + 1,
+        },
+      ]);
+    }
+    const transfer = await transfers.findById(context.transferId);
+    const completed = transfer?.recordCredit();
+    if (!completed) throw new Error('Expected credit to settle the transfer');
+    await transfers.save(completed);
+    await transactionDb.query(
+      "UPDATE transfers SET next_recovery_at = now() - interval '1 second'",
+    );
+    expect(await transfers.requestDueRecoveries(100, 10_000)).toBe(0);
+  });
+
   it('claims old deadlines once per interval across concurrent schedulers without starvation', async () => {
     await expireContext();
     await expiredTransfer();
@@ -965,11 +1059,13 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
         'Injected outbox outage',
       );
       const rows = await transactionDb.query<
-        { next_recovery_at: Date | null }[]
-      >('SELECT next_recovery_at FROM transfers WHERE transfer_id = $1', [
-        context.transferId,
-      ]);
+        { next_recovery_at: Date | null; recovery_attempts: number }[]
+      >(
+        'SELECT next_recovery_at, recovery_attempts FROM transfers WHERE transfer_id = $1',
+        [context.transferId],
+      );
       expect(rows[0]?.next_recovery_at).toBeNull();
+      expect(rows[0]?.recovery_attempts).toBe(0);
     } finally {
       await transactionDb.query('DROP TRIGGER reject_test_recovery ON outbox');
       await transactionDb.query('DROP FUNCTION reject_test_recovery()');
