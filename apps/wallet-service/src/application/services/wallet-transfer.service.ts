@@ -44,10 +44,15 @@ function sortJsonKeys(_key: string, value: unknown): unknown {
 }
 
 /** The same for every retry of one failure, so retries share a DLQ entry. */
-function recoveryFailureId(
-  payload: Record<string, unknown>,
-  error: Error,
-): string {
+function recoveryFailureId(event: unknown, error: Error): string {
+  // Spreading a tombstone or scalar into a record would erase its identity.
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) {
+    return uuidv5(
+      JSON.stringify([error.message, typeof event, event], sortJsonKeys),
+      RECOVERY_FAILURE_NAMESPACE,
+    );
+  }
+  const payload = event as Record<string, unknown>;
   try {
     parseTransferId(payload['transferId']);
   } catch (cause) {
@@ -61,15 +66,20 @@ function recoveryFailureId(
     );
   }
 
+  // Keep the existing field order for normal requests. Only nested objects
+  // need sorting, since malformed fields can arrive in any key order.
+  const identity = {
+    reason: error.message,
+    transferId: payload['transferId'],
+    senderWalletId: payload['senderWalletId'],
+    receiverWalletId: payload['receiverWalletId'],
+    amount: payload['amount'],
+    protocolVersion: payload['protocolVersion'],
+  };
   return uuidv5(
-    JSON.stringify({
-      reason: error.message,
-      transferId: payload['transferId'],
-      senderWalletId: payload['senderWalletId'],
-      receiverWalletId: payload['receiverWalletId'],
-      amount: payload['amount'],
-      protocolVersion: payload['protocolVersion'],
-    }),
+    JSON.stringify(identity, (key, value: unknown) =>
+      value === identity ? value : sortJsonKeys(key, value),
+    ),
     RECOVERY_FAILURE_NAMESPACE,
   );
 }
@@ -161,7 +171,7 @@ export class WalletTransferService {
     // audit evidence, and a refund entry can be replayed on its own.
     const id =
       topic === KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED
-        ? recoveryFailureId(payload, error)
+        ? recoveryFailureId(event, error)
         : uuidv7();
     await this.dlq.routeToDlq(topic, payload, error, attempts, id);
   }

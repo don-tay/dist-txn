@@ -647,6 +647,37 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
       },
     );
 
+    it('groups reordered malformed wallet IDs under a valid transfer ID', async () => {
+      const service = walletApp.get(WalletTransferService);
+      for (const senderWalletId of [
+        { a: 1, b: 2 },
+        { b: 2, a: 1 },
+      ]) {
+        await service.recover({
+          ...context,
+          protocolVersion: 2,
+          senderWalletId,
+          timestamp: new Date().toISOString(),
+        } as never);
+      }
+      expect(await deadLetters()).toMatchObject([{ attempt_count: 2 }]);
+    });
+
+    it('keeps tombstones separate from timestamp-only recovery requests', async () => {
+      const service = walletApp.get(WalletTransferService);
+      for (const event of [null, { timestamp: 'first' }, null]) {
+        await service.recover(event as never);
+      }
+      const entries = await deadLetters();
+      expect(entries).toHaveLength(2);
+      expect(
+        entries.find((e) => e.original_payload.timestamp === 'first'),
+      ).toMatchObject({ attempt_count: 1 });
+      expect(
+        entries.find((e) => e.attempt_count === 2)?.original_payload,
+      ).toEqual({});
+    });
+
     it('reopens a closed entry when the failure returns', async () => {
       await recover({ timestamp: '2026-01-01T00:00:00.000Z' });
       await walletDb.query(
