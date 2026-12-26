@@ -45,8 +45,8 @@ can reorder events across batches; the protocol does not require global ordering
 
 Missing wallets and insufficient balance are business rejections. Database and
 broker faults are not: handlers throw for redelivery instead of publishing a
-business failure. Conflicting decisions/context are saved to the existing DLQ
-after the monetary transaction rolls back.
+business failure. Conflicting decisions, malformed IDs and unsafe amounts are
+saved to the existing DLQ without moving money.
 
 Normal credit rejection preserves the existing API meaning: transaction `FAILED`
 does **not** prove the sender refund has completed. Refund failures use three
@@ -66,14 +66,18 @@ Before enabling the new writers:
 1. Pause transfer creation and stop/drain all old consumers, outbox publishers
    and HTTP DLQ replay writers.
 2. Back up both databases and inventory terminal transactions, queued Kafka
-   messages, unpublished outboxes and outstanding DLQ entries.
+   messages, unpublished outboxes and outstanding DLQ entries. List nonterminal
+   transfers with `amount > 9007199254740991` directly in PostgreSQL. They are
+   outside the supported safe-integer range, conversion may lose precision, and
+   the wallet refuses them. Resolve them manually; they stay unresolved otherwise.
 3. Review and apply the additive schema in
    `docker/timeout-recovery-schema.sql` through the approved maintenance process.
    The psql script defaults to `transaction_db`, `wallet_db` and `wallet_user`;
    override its `transaction_database`, `wallet_database` and `wallet_role`
    variables for configured names. It assigns the new table to the wallet
-   application role. Use a maintenance administrator able to alter both databases
-   and assign that owner, then verify table access using the actual service role.
+   application role and indexes the ledger by `transaction_id`, which blocks
+   ledger writes while it builds. Use a maintenance administrator able to alter
+   both databases and assign that owner, then verify table access using the actual service role.
    This repository does not apply it automatically. Local schema sync and the
    destructive e2e setup use the registered entities instead.
 4. Start only new-version services. Do not re-enable old writers.

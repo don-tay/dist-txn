@@ -1,3 +1,5 @@
+import type { Money, TransferId, WalletId } from '@app/common';
+
 export enum WalletTransferStatus {
   PENDING = 'PENDING',
   DEBITED = 'DEBITED',
@@ -7,10 +9,10 @@ export enum WalletTransferStatus {
 }
 
 export interface WalletTransferContext {
-  readonly transferId: string;
-  readonly senderWalletId: string;
-  readonly receiverWalletId: string;
-  readonly amount: number;
+  readonly transferId: TransferId;
+  readonly senderWalletId: WalletId;
+  readonly receiverWalletId: WalletId;
+  readonly amount: Money;
 }
 
 export class WalletTransferConflict extends Error {}

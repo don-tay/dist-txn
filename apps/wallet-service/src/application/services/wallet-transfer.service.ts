@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import {
+  InvalidValueError,
   KAFKA_TOPICS,
+  parseMoney,
+  parseTransferId,
+  parseWalletId,
   type MonetaryEvent,
   type TransferInitiatedEvent,
   type TransferRecoveryRequestedEvent,
@@ -12,7 +16,10 @@ import {
   Retryable,
   type RetryOptions,
 } from 'typescript-retry-decorator';
-import { WalletTransferConflict } from '../../domain/entities/wallet-transfer';
+import {
+  WalletTransferConflict,
+  type WalletTransferContext,
+} from '../../domain/entities/wallet-transfer';
 import { WalletTransferRepository } from '../../infrastructure/persistence/wallet-transfer.repository';
 import { DlqService } from '../../infrastructure/messaging/dlq.service';
 
@@ -25,6 +32,23 @@ const REFUND_RETRY = {
   useConsoleLogger: false,
 } satisfies RetryOptions;
 
+/** A malformed message can never succeed, so report it as a conflict, not a fault. */
+function parseContext(
+  raw: Record<keyof WalletTransferContext, unknown>,
+): WalletTransferContext {
+  try {
+    return {
+      transferId: parseTransferId(raw.transferId),
+      senderWalletId: parseWalletId(raw.senderWalletId),
+      receiverWalletId: parseWalletId(raw.receiverWalletId),
+      amount: parseMoney(raw.amount),
+    };
+  } catch (error) {
+    if (!(error instanceof InvalidValueError)) throw error;
+    throw new WalletTransferConflict(error.message);
+  }
+}
+
 @Injectable()
 export class WalletTransferService {
   constructor(
@@ -34,22 +58,21 @@ export class WalletTransferService {
 
   async initiate(event: TransferInitiatedEvent): Promise<void> {
     await this.process(KAFKA_TOPICS.TRANSFER_INITIATED, event, () =>
-      this.transfers.initiate(event),
+      this.transfers.initiate(parseContext(event)),
     );
   }
 
   async credit(event: WalletDebitedEvent): Promise<void> {
     await this.process(KAFKA_TOPICS.WALLET_DEBITED, event, () =>
-      this.transfers.credit({
-        ...event,
-        senderWalletId: event.walletId,
-      }),
+      this.transfers.credit(
+        parseContext({ ...event, senderWalletId: event.walletId }),
+      ),
     );
   }
 
   async recover(event: TransferRecoveryRequestedEvent): Promise<void> {
     await this.process(KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED, event, () =>
-      this.transfers.recover(event),
+      this.transfers.recover(parseContext(event)),
     );
   }
 
@@ -65,10 +88,9 @@ export class WalletTransferService {
   @Retryable(REFUND_RETRY)
   async refund(event: WalletCreditFailedEvent): Promise<void> {
     this.requireVersion(event);
-    await this.transfers.refund({
-      ...event,
-      receiverWalletId: event.walletId,
-    });
+    await this.transfers.refund(
+      parseContext({ ...event, receiverWalletId: event.walletId }),
+    );
   }
 
   private requireVersion(event: MonetaryEvent) {

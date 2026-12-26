@@ -169,6 +169,78 @@ describe('Transfer Saga (e2e)', () => {
     );
   });
 
+  describe('Transfer input', () => {
+    it('completes a transfer requested with uppercase wallet IDs', async () => {
+      const [sender, receiver] = [uuidv7(), uuidv7()];
+      await walletDataSource.query(
+        'INSERT INTO wallets (wallet_id, user_id, balance) VALUES ($1, $2, 1000), ($3, $4, 0)',
+        [sender, uuidv7(), receiver, uuidv7()],
+      );
+      const { body } = await request(transactionApp.getHttpServer())
+        .post('/transfers')
+        .send({
+          senderWalletId: sender.toUpperCase(),
+          receiverWalletId: receiver.toUpperCase(),
+          amount: 400,
+        })
+        .expect(202);
+      const canonical = {
+        senderWalletId: sender,
+        receiverWalletId: receiver,
+        amount: 400,
+      };
+      expect(body).toMatchObject(canonical);
+      const [event] = await transactionDataSource.query<{ payload: unknown }[]>(
+        `SELECT payload FROM outbox
+         WHERE aggregate_id = $1 AND event_type = 'TransferInitiated'`,
+        [body.transferId],
+      );
+      expect(event?.payload).toMatchObject(canonical);
+      await waitForSagaCompletion(body.transferId as string, 'COMPLETED');
+    }, 30000);
+
+    const wallet = uuidv7();
+    it.each([
+      ['one wallet in two spellings', wallet.toUpperCase(), 1],
+      ['an unsafe amount', uuidv7(), 2 ** 53],
+      ['a non-string wallet ID', 7, 1],
+    ])('rejects %s', async (_case, receiverWalletId, amount) => {
+      await request(transactionApp.getHttpServer())
+        .post('/transfers')
+        .send({ senderWalletId: wallet, receiverWalletId, amount })
+        .expect(400);
+      expect(
+        await transactionDataSource.query('SELECT 1 FROM transfers'),
+      ).toHaveLength(0);
+    });
+
+    it('accepts and stores the largest safe amount', async () => {
+      const { body } = await request(transactionApp.getHttpServer())
+        .post('/transfers')
+        .send({
+          senderWalletId: wallet,
+          receiverWalletId: uuidv7(),
+          amount: Number.MAX_SAFE_INTEGER,
+        })
+        .expect(202);
+      expect(
+        await transactionDataSource.query(
+          'SELECT amount FROM transfers WHERE transfer_id = $1',
+          [body.transferId],
+        ),
+      ).toEqual([{ amount: '9007199254740991' }]);
+      expect(body.amount).toBe(Number.MAX_SAFE_INTEGER);
+      const [event] = await transactionDataSource.query<
+        { payload: { amount: number } }[]
+      >(
+        `SELECT payload FROM outbox
+         WHERE aggregate_id = $1 AND event_type = 'TransferInitiated'`,
+        [body.transferId],
+      );
+      expect(event?.payload.amount).toBe(Number.MAX_SAFE_INTEGER);
+    });
+  });
+
   describe('Happy Path - Successful Transfer', () => {
     it('should complete a transfer between two wallets with sufficient balance', async () => {
       // 1. Create sender wallet with initial balance

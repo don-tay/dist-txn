@@ -1,10 +1,11 @@
+import { parseMoney, parseTransferId, parseWalletId } from '@app/common';
 import { Transfer, TransferEventType, TransferStatus } from './transfer.entity';
 
 const details = {
-  transferId: 'transfer',
-  senderWalletId: 'sender',
-  receiverWalletId: 'receiver',
-  amount: 500,
+  transferId: parseTransferId('01a2ae10-0082-7028-b9d1-2adf68948e9b'),
+  senderWalletId: parseWalletId('01a2ae10-0082-7028-b9d1-2adf68948e9c'),
+  receiverWalletId: parseWalletId('01a2ae10-0082-7028-b9d1-2adf68948e9d'),
+  amount: parseMoney(500),
   createdAt: new Date(0),
   timeoutAt: new Date(1000),
 };
@@ -14,12 +15,6 @@ describe('Transfer', () => {
   const pending = Transfer.initiate(details);
   const debited = pending.recordDebit();
   if (!debited) throw new Error('Expected a pending transfer to accept debit');
-
-  it.each([0, -1, 1.5])('rejects amount %s', (amount) => {
-    expect(() => Transfer.initiate({ ...details, amount })).toThrow(
-      'positive integer',
-    );
-  });
 
   it('rejects transfers to the same wallet', () => {
     expect(() =>

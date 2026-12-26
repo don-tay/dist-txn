@@ -41,7 +41,6 @@ Each service follows Domain-Driven Design with clear layer separation:
 apps/{service}/src/
 ├── domain/                    # Domain Layer (core business logic)
 │   ├── entities/              # Domain entities (Wallet, Transfer)
-│   ├── value-objects/         # Immutable value types (Money, WalletId)
 │   ├── events/                # Domain events
 │   ├── services/              # Domain services
 │   └── repositories/          # Repository interfaces (ports)
@@ -57,6 +56,9 @@ apps/{service}/src/
     └── http/                  # REST controllers
 ```
 
+Both services share `Money`, `WalletId` and `TransferId` from
+`libs/common/src/value-objects.ts`. That module has no framework dependencies.
+
 **Layer Dependencies (Dependency Rule):**
 
 ```
@@ -70,7 +72,7 @@ Infrastructure (implements Domain interfaces)
 | Concept | Implementation |
 | ------- | -------------- |
 | Aggregate Root | `Wallet` (owns WalletLedgerEntry), `Transfer` |
-| Value Object | `Money`, `WalletId`, `TransferId` |
+| Value Object | `Money`, `WalletId`, `TransferId` (branded primitives in `libs/common`) |
 | Domain Event | `WalletDebited`, `TransferInitiated` |
 | Repository | Interface in domain, implementation in infrastructure |
 | Domain Service | Business logic spanning multiple aggregates |

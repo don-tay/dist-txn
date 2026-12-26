@@ -1,5 +1,6 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { parseMoney, parseTransferId, parseWalletId } from '@app/common';
 import { plainToInstance } from 'class-transformer';
 import { v7 as uuidv7 } from 'uuid';
 import { Transfer } from '../../domain/entities/transfer.entity';
@@ -35,10 +36,10 @@ export class TransferService {
   ): Promise<CreateTransferResponseDto> {
     const createdAt = new Date();
     const transfer = Transfer.initiate({
-      transferId: uuidv7(),
-      senderWalletId,
-      receiverWalletId,
-      amount,
+      transferId: parseTransferId(uuidv7()),
+      senderWalletId: parseWalletId(senderWalletId),
+      receiverWalletId: parseWalletId(receiverWalletId),
+      amount: parseMoney(amount),
       createdAt,
       timeoutAt: new Date(createdAt.getTime() + this.sagaTimeoutMs),
     });

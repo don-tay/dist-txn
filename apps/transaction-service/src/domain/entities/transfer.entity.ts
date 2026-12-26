@@ -1,3 +1,5 @@
+import type { Money, TransferId, WalletId } from '@app/common';
+
 export enum TransferStatus {
   PENDING = 'PENDING',
   DEBITED = 'DEBITED',
@@ -6,10 +8,10 @@ export enum TransferStatus {
 }
 
 interface TransferDetails {
-  readonly transferId: string;
-  readonly senderWalletId: string;
-  readonly receiverWalletId: string;
-  readonly amount: number;
+  readonly transferId: TransferId;
+  readonly senderWalletId: WalletId;
+  readonly receiverWalletId: WalletId;
+  readonly amount: Money;
   readonly timeoutAt: Date;
   readonly createdAt: Date;
 }
@@ -18,6 +20,16 @@ interface TransferState extends TransferDetails {
   readonly status: TransferStatus;
   readonly failureReason: string | null;
   readonly updatedAt: Date;
+}
+
+type BrandedField =
+  'transferId' | 'senderWalletId' | 'receiverWalletId' | 'amount';
+
+interface PersistedTransferState extends Omit<TransferState, BrandedField> {
+  readonly transferId: string;
+  readonly senderWalletId: string;
+  readonly receiverWalletId: string;
+  readonly amount: number;
 }
 
 export enum TransferEventType {
@@ -44,9 +56,6 @@ export class Transfer {
     if (details.senderWalletId === details.receiverWalletId) {
       throw new Error('Sender and receiver wallets must be different');
     }
-    if (!Number.isInteger(details.amount) || details.amount <= 0) {
-      throw new Error('Transfer amount must be a positive integer');
-    }
     return new Transfer(
       {
         ...details,
@@ -59,8 +68,12 @@ export class Transfer {
     );
   }
 
-  static restore(state: TransferState): Transfer {
-    return new Transfer(state, state.status, []);
+  /**
+   * Trusts stored rows. Validating here would let one old row with an unsafe
+   * amount abort a whole recovery batch.
+   */
+  static restore(state: PersistedTransferState): Transfer {
+    return new Transfer(state as TransferState, state.status, []);
   }
 
   recordDebit(): Transfer | null {

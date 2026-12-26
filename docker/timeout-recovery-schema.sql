@@ -33,5 +33,7 @@ CREATE TABLE IF NOT EXISTS wallet_transfers (
   failure_reason text,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS wallet_ledger_transaction_id_idx
+  ON wallet_ledger_entries (transaction_id);
 ALTER TABLE wallet_transfers OWNER TO :"wallet_role";
 COMMIT;

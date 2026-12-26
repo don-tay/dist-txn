@@ -1,20 +1,25 @@
 import { Column, Entity, PrimaryColumn, UpdateDateColumn } from 'typeorm';
-import { bigIntTransformer } from '@app/common';
+import {
+  bigIntTransformer,
+  type Money,
+  type TransferId,
+  type WalletId,
+} from '@app/common';
 import { WalletTransferStatus } from '../../domain/entities/wallet-transfer';
 
 @Entity('wallet_transfers')
 export class WalletTransferOrmEntity {
   @PrimaryColumn('uuid', { name: 'transfer_id' })
-  transferId!: string;
+  transferId!: TransferId;
 
   @Column('uuid', { name: 'sender_wallet_id' })
-  senderWalletId!: string;
+  senderWalletId!: WalletId;
 
   @Column('uuid', { name: 'receiver_wallet_id' })
-  receiverWalletId!: string;
+  receiverWalletId!: WalletId;
 
   @Column('bigint', { transformer: bigIntTransformer })
-  amount!: number;
+  amount!: Money;
 
   @Column('varchar', { length: 20 })
   status!: WalletTransferStatus;

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { jest } from '@jest/globals';
 import type { INestApplication } from '@nestjs/common';
 import { SchedulerRegistry } from '@nestjs/schedule';
@@ -6,11 +7,16 @@ import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
 import { DataSource } from 'typeorm';
 import { v7 as uuidv7 } from 'uuid';
 import type { Consumer } from 'kafkajs';
+import request from 'supertest';
 import {
   generateRefundTransactionId,
   KAFKA_TOPICS,
   LedgerEntryType,
   OutboxEventType,
+  parseMoney,
+  parseTransferId,
+  parseWalletId,
+  type TransferId,
 } from '@app/common';
 import { AppModule as TransactionModule } from '../apps/transaction-service/src/app.module';
 import { AppModule as WalletModule } from '../apps/wallet-service/src/app.module';
@@ -36,6 +42,14 @@ import { OutboxPublisherService as TransactionPublisher } from '../apps/transact
 import { OutboxPublisherService as WalletPublisher } from '../apps/wallet-service/src/application/services/outbox-publisher.service';
 import { KafkaProducerService as TransactionProducer } from '../apps/transaction-service/src/infrastructure/messaging/kafka.producer.service';
 import { KafkaProducerService as WalletProducer } from '../apps/wallet-service/src/infrastructure/messaging/kafka.producer.service';
+
+const ENTRY_POINTS = [
+  'initiate',
+  'credit',
+  'recover',
+  'handleRefund',
+  'replay',
+] as const;
 
 describe('Wallet-owned timeout recovery (e2e)', () => {
   let transactionApp: INestApplication;
@@ -99,16 +113,20 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
       'TRUNCATE wallet_transfers, wallet_ledger_entries, wallets, outbox, dead_letter_queue CASCADE',
     );
     context = {
-      transferId: uuidv7(),
-      senderWalletId: uuidv7(),
-      receiverWalletId: uuidv7(),
-      amount: 500,
+      transferId: newTransferId(),
+      senderWalletId: parseWalletId(uuidv7()),
+      receiverWalletId: parseWalletId(uuidv7()),
+      amount: parseMoney(500),
     };
     await walletDb.getRepository(WalletOrmEntity).insert([
       { walletId: context.senderWalletId, userId: uuidv7(), balance: 1000 },
       { walletId: context.receiverWalletId, userId: uuidv7(), balance: 0 },
     ]);
   });
+
+  function newTransferId() {
+    return parseTransferId(uuidv7());
+  }
 
   async function balances() {
     const sender = await walletDb
@@ -120,7 +138,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     return [sender.balance, receiver.balance];
   }
 
-  async function expiredTransfer(id: string) {
+  async function expiredTransfer(id: TransferId) {
     await transfers.save(
       Transfer.initiate({
         ...context,
@@ -466,7 +484,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   it('rejects changed immutable context without moving money', async () => {
     await wallets.initiate(context);
     await expect(
-      wallets.credit({ ...context, amount: 100 }),
+      wallets.credit({ ...context, amount: parseMoney(100) }),
     ).rejects.toBeInstanceOf(WalletTransferConflict);
     expect(await balances()).toEqual([500, 0]);
   });
@@ -508,8 +526,154 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     ).toHaveLength(1);
   });
 
+  /** Delivers unchecked input the way Kafka or an HTTP replay would. */
+  async function deliver(
+    entry: (typeof ENTRY_POINTS)[number],
+    input: Record<keyof WalletTransferContext, unknown>,
+  ) {
+    const service = walletApp.get(WalletTransferService);
+    const walletId =
+      entry === 'credit' ? input.senderWalletId : input.receiverWalletId;
+    const event = {
+      ...input,
+      walletId,
+      protocolVersion: 2,
+      reason: 'Wallet not found',
+      timestamp: new Date().toISOString(),
+    } as never;
+    if (entry !== 'replay') return service[entry](event);
+    const id = uuidv7();
+    await walletDb.query(
+      `INSERT INTO dead_letter_queue
+         (id, original_topic, original_payload, error_message, attempt_count, status, created_at)
+       VALUES ($1, $2, $3, 'Refund failed', 3, 'PENDING', now())`,
+      [id, KAFKA_TOPICS.WALLET_CREDIT_FAILED, JSON.stringify(event)],
+    );
+    const { body } = await request(walletApp.getHttpServer())
+      .post(`/admin/dlq/${id}/replay`)
+      .expect(200);
+    return body.message as string;
+  }
+
+  it.each(ENTRY_POINTS)('%s accepts uppercase UUIDs', async (entry) => {
+    if (entry !== 'initiate') await wallets.initiate(context);
+    if (entry === 'handleRefund' || entry === 'replay')
+      await wallets.cancel(context);
+    await deliver(entry, {
+      transferId: context.transferId.toUpperCase(),
+      senderWalletId: context.senderWalletId.toUpperCase(),
+      receiverWalletId: context.receiverWalletId.toUpperCase(),
+      amount: context.amount,
+    });
+    expect(await balances()).toEqual(
+      { initiate: [500, 0], credit: [500, 500] }[entry as string] ?? [1000, 0],
+    );
+    expect(
+      await walletDb.query('SELECT status FROM dead_letter_queue'),
+    ).toEqual(entry === 'replay' ? [{ status: 'PROCESSED' }] : []);
+    const events = await walletDb.query<
+      { aggregate_id: string; payload: { transferId: string } }[]
+    >('SELECT aggregate_id, payload FROM outbox');
+    for (const event of events) {
+      expect(event.aggregate_id).toBe(context.transferId);
+      expect(event.payload.transferId).toBe(context.transferId);
+    }
+  });
+
+  it.each(
+    ENTRY_POINTS.flatMap((entry) =>
+      [
+        { transferId: 'not-a-uuid' },
+        { senderWalletId: 7 },
+        { receiverWalletId: null },
+        { amount: 2 ** 53 },
+      ].map((invalid) => [entry, invalid] as const),
+    ),
+  )('%s refuses %j without moving money', async (entry, invalid) => {
+    const reply = await deliver(entry, { ...context, ...invalid });
+    if (entry === 'replay') expect(reply).toMatch(/must be a/);
+    expect(await balances()).toEqual([1000, 0]);
+    expect(await walletDb.getRepository(WalletTransferOrmEntity).count()).toBe(
+      0,
+    );
+    expect(await walletDb.query('SELECT id FROM outbox')).toHaveLength(0);
+    const deadLetters = await walletDb.query(
+      'SELECT status, error_message FROM dead_letter_queue',
+    );
+    expect(deadLetters).toEqual([
+      entry === 'replay'
+        ? { status: 'FAILED', error_message: 'Refund failed' }
+        : {
+            status: 'PENDING',
+            error_message: expect.stringMatching(/must be a/),
+          },
+    ]);
+  });
+
+  it('processes a valid message queued behind a malformed one', async () => {
+    const event = {
+      ...context,
+      protocolVersion: 2,
+      timestamp: new Date().toISOString(),
+    };
+    const producer = transactionApp.get(TransactionProducer);
+    for (const amount of [2 ** 53, context.amount])
+      await producer.publish(
+        KAFKA_TOPICS.TRANSFER_INITIATED,
+        context.transferId,
+        { ...event, amount },
+      );
+    await waitFor(async () => (await balances())[0] === 500);
+    expect(
+      await walletDb.query(
+        `SELECT id FROM dead_letter_queue
+         WHERE original_payload->>'transferId' = $1`,
+        [context.transferId],
+      ),
+    ).toHaveLength(1);
+  }, 20000);
+
+  it('claims other due transfers alongside an old row with an unsafe amount', async () => {
+    const old = newTransferId();
+    await expiredTransfer(old);
+    await expiredTransfer(context.transferId);
+    await transactionDb.query(
+      'UPDATE transfers SET amount = 9007199254740993 WHERE transfer_id = $1',
+      [old],
+    );
+    expect(await transfers.requestDueRecoveries(100, 60_000)).toBe(2);
+  });
+
+  it('creates the ledger index with the maintenance SQL and keeps it on schema sync', async () => {
+    const script = await readFile('docker/timeout-recovery-schema.sql', 'utf8');
+    const walletSql = script
+      .split('\\connect :wallet_database')[1]
+      ?.replace(':"wallet_role"', 'CURRENT_USER');
+    if (!walletSql) throw new Error('Wallet section missing from script');
+    const indexes = () =>
+      walletDb.query<{ indexdef: string }[]>(
+        `SELECT indexdef FROM pg_indexes
+         WHERE indexname = 'wallet_ledger_transaction_id_idx'`,
+      );
+    const expected = [
+      {
+        indexdef: expect.stringMatching(
+          /^CREATE INDEX .*wallet_ledger_entries .*\(transaction_id\)$/,
+        ),
+      },
+    ];
+    await walletDb.query('DROP INDEX wallet_ledger_transaction_id_idx');
+    try {
+      await walletDb.query(walletSql);
+      expect(await indexes()).toEqual(expected);
+    } finally {
+      await walletDb.synchronize();
+    }
+    expect(await indexes()).toEqual(expected);
+  });
+
   it('claims old deadlines once per interval across concurrent schedulers without starvation', async () => {
-    const other = uuidv7();
+    const other = newTransferId();
     await expiredTransfer(context.transferId);
     await expiredTransfer(other);
     const claims = await Promise.all([
@@ -527,7 +691,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     await transactionDb.query(
       `UPDATE transfers SET next_recovery_at = clock_timestamp() - interval '1 second'`,
     );
-    const newcomer = uuidv7();
+    const newcomer = newTransferId();
     await expiredTransfer(newcomer);
     expect(await transfers.requestDueRecoveries(1, 60_000)).toBe(1);
     const [newRequest] = await transactionDb.query<{ aggregate_id: string }[]>(
@@ -654,7 +818,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
 
   it('redelivers after a wallet database error while unrelated recovery progresses', async () => {
     const producer = transactionApp.get(TransactionProducer);
-    const marker = { ...context, transferId: uuidv7() };
+    const marker = { ...context, transferId: newTransferId() };
     await wallets.cancel(marker);
     const original = wallets.initiate.bind(wallets);
     const seen = jest.spyOn(wallets, 'initiate');
@@ -683,7 +847,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
         }
         await original(event);
       });
-      const unrelated = { ...context, transferId: uuidv7() };
+      const unrelated = { ...context, transferId: newTransferId() };
       await producer.publish(
         KAFKA_TOPICS.TRANSFER_INITIATED,
         context.transferId,
@@ -729,7 +893,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     await expiredTransfer(context.transferId);
     await wallets.initiate(context);
     const producer = transactionApp.get(TransactionProducer);
-    const marker = { ...context, transferId: uuidv7() };
+    const marker = { ...context, transferId: newTransferId() };
     await producer.publish(
       KAFKA_TOPICS.TRANSFER_RECOVERY_REQUESTED,
       marker.transferId,
