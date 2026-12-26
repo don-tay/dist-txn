@@ -172,8 +172,6 @@ export class WalletTransferRepository {
       transfer: WalletTransferOrmEntity,
     ) => Promise<T> | T,
   ): Promise<T> {
-    if (context.senderWalletId === context.receiverWalletId)
-      throw new WalletTransferConflict('Sender and receiver must be different');
     return this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(WalletTransferOrmEntity);
       const inserted = await repo

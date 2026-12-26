@@ -16,7 +16,6 @@ import {
   parseMoney,
   parseTransferId,
   parseWalletId,
-  type TransferId,
 } from '@app/common';
 import { AppModule as TransactionModule } from '../apps/transaction-service/src/app.module';
 import { AppModule as WalletModule } from '../apps/wallet-service/src/app.module';
@@ -50,6 +49,7 @@ const ENTRY_POINTS = [
   'handleRefund',
   'replay',
 ] as const;
+const SAME_WALLET = { receiverWalletId: 'same as sender' };
 
 describe('Wallet-owned timeout recovery (e2e)', () => {
   let transactionApp: INestApplication;
@@ -138,15 +138,18 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     return [sender.balance, receiver.balance];
   }
 
-  async function expiredTransfer(id: TransferId) {
-    await transfers.save(
-      Transfer.initiate({
-        ...context,
-        transferId: id,
-        createdAt: new Date(Date.now() - 120_000),
-        timeoutAt: new Date(Date.now() - 60_000),
-      }),
-    );
+  async function expiredTransfer() {
+    const transfer = Transfer.initiate({
+      ...context,
+      createdAt: new Date(Date.now() - 120_000),
+      timeoutAt: new Date(Date.now() - 60_000),
+    });
+    await transfers.save(transfer);
+    return transfer.state.transferId;
+  }
+
+  async function expireContext() {
+    context = { ...context, transferId: await expiredTransfer() };
   }
 
   async function ledger(type: LedgerEntryType) {
@@ -188,7 +191,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   }
 
   it('does not fail or refund an overdue transfer without wallet confirmation', async () => {
-    await expiredTransfer(context.transferId);
+    await expireContext();
     await transfers.requestDueRecoveries(100, 60_000);
     expect((await transfers.findById(context.transferId))?.state.status).toBe(
       'PENDING',
@@ -587,11 +590,17 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
         { senderWalletId: 7 },
         { receiverWalletId: null },
         { amount: 2 ** 53 },
+        SAME_WALLET,
       ].map((invalid) => [entry, invalid] as const),
     ),
   )('%s refuses %j without moving money', async (entry, invalid) => {
-    const reply = await deliver(entry, { ...context, ...invalid });
-    if (entry === 'replay') expect(reply).toMatch(/must be a/);
+    const reply = await deliver(entry, {
+      ...context,
+      ...(invalid === SAME_WALLET
+        ? { receiverWalletId: context.senderWalletId.toUpperCase() }
+        : invalid),
+    });
+    if (entry === 'replay') expect(reply).toMatch(/must be (a|different)/);
     expect(await balances()).toEqual([1000, 0]);
     expect(await walletDb.getRepository(WalletTransferOrmEntity).count()).toBe(
       0,
@@ -605,10 +614,20 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
         ? { status: 'FAILED', error_message: 'Refund failed' }
         : {
             status: 'PENDING',
-            error_message: expect.stringMatching(/must be a/),
+            error_message: expect.stringMatching(/must be (a|different)/),
           },
     ]);
   });
+
+  it.each(['initiate', 'credit', 'recover', 'handleRefund'] as const)(
+    '%s quarantines an empty message',
+    async (entry) => {
+      await walletApp.get(WalletTransferService)[entry](null as never);
+      expect(
+        await walletDb.query('SELECT original_payload FROM dead_letter_queue'),
+      ).toEqual([{ original_payload: {} }]);
+    },
+  );
 
   it('processes a valid message queued behind a malformed one', async () => {
     const event = {
@@ -634,9 +653,8 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   }, 20000);
 
   it('claims other due transfers alongside an old row with an unsafe amount', async () => {
-    const old = newTransferId();
-    await expiredTransfer(old);
-    await expiredTransfer(context.transferId);
+    const old = await expiredTransfer();
+    await expireContext();
     await transactionDb.query(
       'UPDATE transfers SET amount = 9007199254740993 WHERE transfer_id = $1',
       [old],
@@ -673,9 +691,8 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   });
 
   it('claims old deadlines once per interval across concurrent schedulers without starvation', async () => {
-    const other = newTransferId();
-    await expiredTransfer(context.transferId);
-    await expiredTransfer(other);
+    await expireContext();
+    await expiredTransfer();
     const claims = await Promise.all([
       transfers.requestDueRecoveries(1, 60_000),
       transfers.requestDueRecoveries(1, 60_000),
@@ -691,8 +708,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
     await transactionDb.query(
       `UPDATE transfers SET next_recovery_at = clock_timestamp() - interval '1 second'`,
     );
-    const newcomer = newTransferId();
-    await expiredTransfer(newcomer);
+    const newcomer = await expiredTransfer();
     expect(await transfers.requestDueRecoveries(1, 60_000)).toBe(1);
     const [newRequest] = await transactionDb.query<{ aggregate_id: string }[]>(
       'SELECT aggregate_id FROM outbox WHERE event_type = $1 ORDER BY created_at DESC LIMIT 1',
@@ -705,7 +721,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   });
 
   it('rolls back the scheduling claim when its outbox insert fails', async () => {
-    await expiredTransfer(context.transferId);
+    await expireContext();
     await transactionDb.query(`CREATE FUNCTION reject_test_recovery() RETURNS trigger
       LANGUAGE plpgsql AS $$ BEGIN
         RAISE EXCEPTION 'Injected outbox outage';
@@ -730,7 +746,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   });
 
   it('awaits broker confirmation and retains an outbox row after rejection in both services', async () => {
-    await expiredTransfer(context.transferId);
+    await expireContext();
     await wallets.initiate(context);
     for (const [db, publisher, producer] of [
       [
@@ -787,7 +803,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   });
 
   it('recovers an already credited wallet through Kafka and ignores a legacy failure', async () => {
-    await expiredTransfer(context.transferId);
+    await expireContext();
     await wallets.initiate(context);
     await wallets.credit(context);
     await transactionApp
@@ -890,7 +906,7 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
   }, 25000);
 
   it('restarts after refund commit and broker acceptance without losing recovery or refunding twice', async () => {
-    await expiredTransfer(context.transferId);
+    await expireContext();
     await wallets.initiate(context);
     const producer = transactionApp.get(TransactionProducer);
     const marker = { ...context, transferId: newTransferId() };

@@ -401,18 +401,26 @@ describe('Outbox Pattern (e2e)', () => {
 
       const transferId = transferResponse.body.transferId as string;
 
-      // 3. Manually trigger outbox processing
-      await transactionOutboxPublisher.processOutbox();
+      // 3. Trigger processing until published: a call that overlaps the
+      // scheduled poll returns before that poll finishes.
+      const isPublished = async () =>
+        (
+          await transactionDataSource.query<unknown[]>(
+            `SELECT 1 FROM outbox
+             WHERE aggregate_id = $1
+             AND event_type = 'TransferInitiated'
+             AND published_at IS NOT NULL`,
+            [transferId],
+          )
+        ).length === 1;
+      const deadline = Date.now() + 4000;
+      while (!(await isPublished()) && Date.now() < deadline) {
+        await transactionOutboxPublisher.processOutbox();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
 
       // 4. Verify transfer.initiated entry is published
-      const publishedEntries = await transactionDataSource.query(
-        `SELECT * FROM outbox 
-         WHERE aggregate_id = $1 
-         AND event_type = 'TransferInitiated' 
-         AND published_at IS NOT NULL`,
-        [transferId],
-      );
-      expect(publishedEntries).toHaveLength(1);
+      expect(await isPublished()).toBe(true);
     });
   });
 

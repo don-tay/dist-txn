@@ -1,6 +1,8 @@
 import {
   KAFKA_TOPICS,
+  parseTransferId,
   type KafkaTopic,
+  type TransferId,
   type WalletCreditFailedEvent,
   type WalletCreditedEvent,
   type WalletDebitFailedEvent,
@@ -74,14 +76,18 @@ export class KafkaEventHandler {
     @Ctx() context: KafkaContext,
   ): Promise<void> {
     await this.applyWalletResult(context, event, (transfer) => {
-      const expectedStatus =
-        event.status === 'COMPLETED'
-          ? TransferStatus.COMPLETED
-          : TransferStatus.FAILED;
+      const status: unknown = event.status;
       if (
+        status !== TransferStatus.COMPLETED &&
+        status !== TransferStatus.FAILED
+      ) {
+        this.logger.error(
+          `Unconfirmed wallet outcome ignored for ${event.transferId}; awaiting recovery`,
+        );
+      } else if (
         (transfer.state.status === TransferStatus.COMPLETED ||
           transfer.state.status === TransferStatus.FAILED) &&
-        transfer.state.status !== expectedStatus
+        transfer.state.status !== status
       ) {
         this.logger.error(`Conflicting wallet outcome for ${event.transferId}`);
       }
@@ -100,16 +106,24 @@ export class KafkaEventHandler {
 
   private async applyWalletResult(
     context: KafkaContext,
-    event: MonetaryEvent & { readonly transferId: string },
+    event: (MonetaryEvent & { readonly transferId: string }) | null,
     apply: (transfer: Transfer) => Transfer | null,
   ): Promise<void> {
     await context.getHeartbeat()();
-    if (event.protocolVersion !== 2) {
+    if (event?.protocolVersion !== 2) {
       this.logger.warn(
-        `Legacy result ignored for ${event.transferId}; awaiting recovery`,
+        `Legacy result ignored for ${String(event?.transferId)}; awaiting recovery`,
       );
       return;
     }
-    await this.transfers.applyWalletResult(event.transferId, apply);
+    let transferId: TransferId;
+    try {
+      transferId = parseTransferId(event.transferId);
+    } catch {
+      // Redelivery cannot fix the message and would block the partition.
+      this.logger.error('Wallet result ignored: malformed transfer ID');
+      return;
+    }
+    await this.transfers.applyWalletResult(transferId, apply);
   }
 }

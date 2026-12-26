@@ -6,26 +6,31 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 import { Expose } from 'class-transformer';
-import { bigIntTransformer } from '@app/common';
+import {
+  bigIntTransformer,
+  type Money,
+  type TransferId,
+  type WalletId,
+} from '@app/common';
 import { TransferStatus } from '../../domain/entities/transfer.entity';
 
 @Entity('transfers')
 export class TransferOrmEntity {
   @PrimaryColumn('uuid', { name: 'transfer_id' })
   @Expose()
-  transferId!: string;
+  transferId!: TransferId;
 
   @Column('uuid', { name: 'sender_wallet_id' })
   @Expose()
-  senderWalletId!: string;
+  senderWalletId!: WalletId;
 
   @Column('uuid', { name: 'receiver_wallet_id' })
   @Expose()
-  receiverWalletId!: string;
+  receiverWalletId!: WalletId;
 
   @Column('bigint', { transformer: bigIntTransformer })
   @Expose()
-  amount!: number;
+  amount!: Money;
 
   @Column({
     type: 'varchar',

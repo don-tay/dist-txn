@@ -1,8 +1,7 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { parseMoney, parseTransferId, parseWalletId } from '@app/common';
+import { parseTransferId, type TransferId } from '@app/common';
 import { plainToInstance } from 'class-transformer';
-import { v7 as uuidv7 } from 'uuid';
 import { Transfer } from '../../domain/entities/transfer.entity';
 import {
   TRANSFER_REPOSITORY,
@@ -36,10 +35,9 @@ export class TransferService {
   ): Promise<CreateTransferResponseDto> {
     const createdAt = new Date();
     const transfer = Transfer.initiate({
-      transferId: parseTransferId(uuidv7()),
-      senderWalletId: parseWalletId(senderWalletId),
-      receiverWalletId: parseWalletId(receiverWalletId),
-      amount: parseMoney(amount),
+      senderWalletId,
+      receiverWalletId,
+      amount,
       createdAt,
       timeoutAt: new Date(createdAt.getTime() + this.sagaTimeoutMs),
     });
@@ -50,7 +48,9 @@ export class TransferService {
   }
 
   async getTransfer(transferId: string): Promise<TransferResponseDto> {
-    const transfer = await this.transferRepository.findById(transferId);
+    const transfer = await this.transferRepository.findById(
+      parseTransferId(transferId),
+    );
     if (!transfer) throw new NotFoundException('Transfer not found');
     return plainToInstance(TransferResponseDto, transfer.state, {
       excludeExtraneousValues: true,
@@ -58,7 +58,7 @@ export class TransferService {
   }
 
   async applyWalletResult(
-    transferId: string,
+    transferId: TransferId,
     apply: (transfer: Transfer) => Transfer | null,
   ): Promise<void> {
     let settled = false;

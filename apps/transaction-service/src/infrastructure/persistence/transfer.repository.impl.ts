@@ -3,6 +3,7 @@ import {
   OutboxEventType,
   type TransferCompletedEvent,
   type TransferFailedEvent,
+  type TransferId,
   type TransferInitiatedEvent,
   type TransferRecoveryRequestedEvent,
 } from '@app/common';
@@ -54,7 +55,7 @@ export class TransferRepositoryImpl implements TransferRepository {
     });
   }
 
-  async findById(transferId: string): Promise<Transfer | null> {
+  async findById(transferId: TransferId): Promise<Transfer | null> {
     const entity = await this.ormRepository.findOneBy({ transferId });
     return entity ? Transfer.restore(entity) : null;
   }

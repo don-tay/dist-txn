@@ -48,6 +48,11 @@ broker faults are not: handlers throw for redelivery instead of publishing a
 business failure. Conflicting decisions, malformed IDs and unsafe amounts are
 saved to the existing DLQ without moving money.
 
+The transaction service settles a recovered transfer only on `COMPLETED` or
+`FAILED`. It logs and skips results with any other status, a malformed transfer ID
+or an empty payload; the transfer stays unresolved, so scheduled recovery asks
+again.
+
 Normal credit rejection preserves the existing API meaning: transaction `FAILED`
 does **not** prove the sender refund has completed. Refund failures use three
 attempts and then the DLQ. Since terminal transactions are not scheduler

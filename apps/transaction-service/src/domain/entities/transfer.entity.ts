@@ -1,4 +1,12 @@
-import type { Money, TransferId, WalletId } from '@app/common';
+import {
+  parseMoney,
+  parseTransferId,
+  parseWalletId,
+  type Money,
+  type TransferId,
+  type WalletId,
+} from '@app/common';
+import { v7 as uuidv7 } from 'uuid';
 
 export enum TransferStatus {
   PENDING = 'PENDING',
@@ -7,29 +15,24 @@ export enum TransferStatus {
   FAILED = 'FAILED',
 }
 
-interface TransferDetails {
+interface NewTransfer {
+  readonly senderWalletId: string;
+  readonly receiverWalletId: string;
+  readonly amount: number;
+  readonly timeoutAt: Date;
+  readonly createdAt: Date;
+}
+
+interface TransferState {
   readonly transferId: TransferId;
   readonly senderWalletId: WalletId;
   readonly receiverWalletId: WalletId;
   readonly amount: Money;
   readonly timeoutAt: Date;
   readonly createdAt: Date;
-}
-
-interface TransferState extends TransferDetails {
   readonly status: TransferStatus;
   readonly failureReason: string | null;
   readonly updatedAt: Date;
-}
-
-type BrandedField =
-  'transferId' | 'senderWalletId' | 'receiverWalletId' | 'amount';
-
-interface PersistedTransferState extends Omit<TransferState, BrandedField> {
-  readonly transferId: string;
-  readonly senderWalletId: string;
-  readonly receiverWalletId: string;
-  readonly amount: number;
 }
 
 export enum TransferEventType {
@@ -52,13 +55,20 @@ export class Transfer {
     readonly events: readonly TransferEvent[],
   ) {}
 
-  static initiate(details: TransferDetails): Transfer {
-    if (details.senderWalletId === details.receiverWalletId) {
+  static initiate(details: NewTransfer): Transfer {
+    const senderWalletId = parseWalletId(details.senderWalletId);
+    const receiverWalletId = parseWalletId(details.receiverWalletId);
+    if (senderWalletId === receiverWalletId) {
       throw new Error('Sender and receiver wallets must be different');
     }
     return new Transfer(
       {
-        ...details,
+        transferId: parseTransferId(uuidv7()),
+        senderWalletId,
+        receiverWalletId,
+        amount: parseMoney(details.amount),
+        timeoutAt: details.timeoutAt,
+        createdAt: details.createdAt,
         status: TransferStatus.PENDING,
         failureReason: null,
         updatedAt: details.createdAt,
@@ -69,11 +79,11 @@ export class Transfer {
   }
 
   /**
-   * Trusts stored rows. Validating here would let one old row with an unsafe
-   * amount abort a whole recovery batch.
+   * Trusts stored rows: old ones may hold an unsafe amount despite the `Money`
+   * type. Validating here would let one of them abort a whole recovery batch.
    */
-  static restore(state: PersistedTransferState): Transfer {
-    return new Transfer(state as TransferState, state.status, []);
+  static restore(state: TransferState): Transfer {
+    return new Transfer(state, state.status, []);
   }
 
   recordDebit(): Transfer | null {
@@ -112,14 +122,23 @@ export class Transfer {
     );
   }
 
+  /** Settles only on a confirmed terminal status; the message is unvalidated. */
   recordRecovery(outcome: {
-    status: 'COMPLETED' | 'FAILED';
+    status: unknown;
     reason: string | null;
   }): Transfer | null {
     if (!this.canSettleCredit()) return null;
-    return outcome.status === 'COMPLETED'
-      ? this.recordCredit()
-      : this.fail(outcome.reason ?? 'Wallet recovery: cancelled', new Date());
+    switch (outcome.status) {
+      case TransferStatus.COMPLETED:
+        return this.recordCredit();
+      case TransferStatus.FAILED:
+        return this.fail(
+          outcome.reason ?? 'Wallet recovery: cancelled',
+          new Date(),
+        );
+      default:
+        return null;
+    }
   }
 
   private canSettleCredit(): boolean {
