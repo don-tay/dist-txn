@@ -81,9 +81,9 @@ export class DlqService {
   /**
    * Mark a DLQ entry as processed.
    */
-  async markProcessed(id: string): Promise<DeadLetter | null> {
+  async markProcessed(entry: DeadLetter): Promise<boolean> {
     return this.deadLetterRepository.updateStatus(
-      id,
+      entry,
       DeadLetterStatus.PROCESSED,
       new Date(),
     );
@@ -92,7 +92,10 @@ export class DlqService {
   /**
    * Mark a DLQ entry as failed (after replay attempt).
    */
-  async markFailed(id: string): Promise<DeadLetter | null> {
-    return this.deadLetterRepository.updateStatus(id, DeadLetterStatus.FAILED);
+  async markFailed(entry: DeadLetter): Promise<boolean> {
+    return this.deadLetterRepository.updateStatus(
+      entry,
+      DeadLetterStatus.FAILED,
+    );
   }
 }

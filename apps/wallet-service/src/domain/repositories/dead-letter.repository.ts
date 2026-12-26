@@ -24,13 +24,13 @@ export interface DeadLetterRepository {
   findAll(status?: DeadLetterStatus): Promise<DeadLetter[]>;
 
   /**
-   * Update the status of a dead letter.
+   * Update only the occurrence read by replay. False means no matching row.
    */
   updateStatus(
-    id: string,
+    entry: DeadLetter,
     status: DeadLetterStatus,
     processedAt?: Date,
-  ): Promise<DeadLetter | null>;
+  ): Promise<boolean>;
 }
 
 export const DEAD_LETTER_REPOSITORY = Symbol('DEAD_LETTER_REPOSITORY');

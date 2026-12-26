@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import {
+  InvalidValueError,
   KAFKA_TOPICS,
+  parseTransferId,
   type MonetaryEvent,
   type TransferInitiatedEvent,
   type TransferRecoveryRequestedEvent,
@@ -31,11 +33,34 @@ const REFUND_RETRY = {
 
 const RECOVERY_FAILURE_NAMESPACE = 'b0d2ff0a-6c1e-4a57-9d43-3f0c8a7e5b12';
 
+function sortJsonKeys(_key: string, value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const fields = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(fields)
+      .sort()
+      .map((key) => [key, fields[key]]),
+  );
+}
+
 /** The same for every retry of one failure, so retries share a DLQ entry. */
 function recoveryFailureId(
   payload: Record<string, unknown>,
   error: Error,
 ): string {
+  try {
+    parseTransferId(payload['transferId']);
+  } catch (cause) {
+    if (!(cause instanceof InvalidValueError)) throw cause;
+    // Without a usable ID, even unexpected fields may distinguish requests.
+    const evidence = { ...payload };
+    delete evidence['timestamp'];
+    return uuidv5(
+      JSON.stringify([error.message, evidence], sortJsonKeys),
+      RECOVERY_FAILURE_NAMESPACE,
+    );
+  }
+
   return uuidv5(
     JSON.stringify({
       reason: error.message,

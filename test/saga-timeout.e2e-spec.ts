@@ -37,6 +37,7 @@ import {
   type WalletTransferContext,
 } from '../apps/wallet-service/src/domain/entities/wallet-transfer';
 import { WalletTransferService } from '../apps/wallet-service/src/application/services/wallet-transfer.service';
+import { DlqService } from '../apps/wallet-service/src/infrastructure/messaging/dlq.service';
 import { OutboxPublisherService as TransactionPublisher } from '../apps/transaction-service/src/application/services/outbox-publisher.service';
 import { OutboxPublisherService as WalletPublisher } from '../apps/wallet-service/src/application/services/outbox-publisher.service';
 import { KafkaProducerService as TransactionProducer } from '../apps/transaction-service/src/infrastructure/messaging/kafka.producer.service';
@@ -471,9 +472,10 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
           status: string;
           processed_at: Date | null;
           created_at: Date;
-          original_payload: { timestamp: string };
+          error_message: string;
+          original_payload: { timestamp: string; transferId?: string | null };
         }[]
-      >('SELECT * FROM dead_letter_queue ORDER BY created_at');
+      >('SELECT * FROM dead_letter_queue');
 
     beforeEach(async () => {
       await ledger(LedgerEntryType.DEBIT);
@@ -511,7 +513,63 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
       expect(entries.map((entry) => entry.attempt_count)).toEqual([5]);
     });
 
-    it('keeps other reasons, content and topics separate', async () => {
+    it('keeps a new failure reason separate for the exact same request', async () => {
+      const event = { timestamp: '2026-01-01T00:00:00.000Z' };
+      await recover(event);
+      await walletDb.query(
+        'UPDATE wallet_ledger_entries SET amount = amount + 1',
+      );
+      await recover(event);
+      const entries = await deadLetters();
+      expect(new Set(entries.map(({ id }) => id)).size).toBe(2);
+      expect(entries.map(({ error_message }) => error_message).sort()).toEqual([
+        'Contradictory legacy ledger history',
+        'Ledger amount conflicts with transfer',
+      ]);
+    });
+
+    it('leaves a newer recovery pending when a stale replay fails', async () => {
+      await recover({ timestamp: '2026-01-01T00:00:10.000Z' });
+      const [entry] = await deadLetters();
+      if (!entry) throw new Error('Expected a recovery failure');
+      // Replay uses the root module's provider, not KafkaModule's instance.
+      const dlq = walletApp
+        .select(WalletModule)
+        .get(DlqService, { strict: true });
+      const read = dlq.getById.bind(dlq);
+      const spy = jest
+        .spyOn(dlq, 'getById')
+        .mockImplementationOnce(async (id) => {
+          const snapshot = await read(id);
+          await recover({ timestamp: '2026-01-01T00:00:00.000Z' });
+          return snapshot;
+        });
+      const server = walletApp.getHttpServer();
+      const replay = () =>
+        request(server).post(`/admin/dlq/${entry.id}/replay`).expect(200);
+      try {
+        expect((await replay()).body).toMatchObject({
+          success: false,
+          message: expect.stringContaining('Unsupported topic'),
+        });
+        expect(spy).toHaveBeenCalledWith(entry.id);
+        expect(await deadLetters()).toMatchObject([
+          { id: entry.id, attempt_count: 2, status: 'PENDING' },
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      const pending = await request(server)
+        .get('/admin/dlq?status=PENDING')
+        .expect(200);
+      expect(pending.body).toMatchObject([{ id: entry.id, attemptCount: 2 }]);
+      await replay();
+      expect(await deadLetters()).toMatchObject([
+        { id: entry.id, attempt_count: 2, status: 'FAILED' },
+      ]);
+    });
+
+    it('keeps other content and topics separate', async () => {
       const timestamp = '2026-01-01T00:00:00.000Z';
       await recover({ timestamp });
       await recover({ timestamp, amount: 2 ** 53 });
@@ -535,7 +593,57 @@ describe('Wallet-owned timeout recovery (e2e)', () => {
         await send(transferId);
         await send(transferId === null ? undefined : null);
         const entries = await deadLetters();
-        expect(entries.map((entry) => entry.attempt_count)).toEqual([2, 1]);
+        expect(entries).toHaveLength(2);
+        for (const entry of entries) {
+          expect(entry.attempt_count).toBe(
+            entry.original_payload.transferId === transferId ? 2 : 1,
+          );
+        }
+      },
+    );
+
+    it.each([{}, { transferId: 'invalid' }])(
+      'preserves distinct malformed evidence for %j',
+      async (identity) => {
+        const send = (
+          transactionId: string,
+          metadata: object,
+          timestamp: string,
+        ) =>
+          walletApp.get(WalletTransferService).recover({
+            protocolVersion: 2,
+            ...identity,
+            transactionId,
+            metadata,
+            timestamp,
+          } as never);
+        await send('a', { x: 1, timestamp: 2 }, 'first');
+        await send('a', { timestamp: 2, x: 1 }, 'second');
+        await send('b', { x: 1, timestamp: 2 }, 'third');
+        await send('a', { x: 1, timestamp: 3 }, 'fourth');
+        const entries = await deadLetters();
+        expect(entries).toHaveLength(3);
+        expect(entries).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              attempt_count: 2,
+              original_payload: expect.objectContaining({
+                transactionId: 'a',
+                timestamp: 'second',
+              }),
+            }),
+            expect.objectContaining({
+              attempt_count: 1,
+              original_payload: expect.objectContaining({ transactionId: 'b' }),
+            }),
+            expect.objectContaining({
+              attempt_count: 1,
+              original_payload: expect.objectContaining({
+                metadata: { x: 1, timestamp: 3 },
+              }),
+            }),
+          ]),
+        );
       },
     );
 

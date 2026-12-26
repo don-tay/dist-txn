@@ -71,18 +71,15 @@ export class DeadLetterRepositoryImpl implements DeadLetterRepository {
   }
 
   async updateStatus(
-    id: string,
+    entry: DeadLetter,
     status: DeadLetterStatus,
     processedAt?: Date,
-  ): Promise<DeadLetter | null> {
+  ): Promise<boolean> {
+    // A concurrent quarantine increments the count and reopens the entry.
     const result = await this.ormRepository.update(
-      { id },
-      { status, ...(processedAt ? { processedAt } : {}) },
+      { id: entry.id, attemptCount: entry.attemptCount },
+      { status, processedAt: processedAt ?? null },
     );
-    if (result.affected === 0) {
-      return null;
-    }
-
-    return this.findById(id);
+    return result.affected === 1;
   }
 }
