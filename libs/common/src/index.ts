@@ -5,3 +5,4 @@ export * from './outbox.js';
 export * from './transformers.js';
 export * from './utils.js';
 export * from './value-objects.js';
+export * from './http-validation.js';
